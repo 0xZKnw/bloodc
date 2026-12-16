@@ -2,20 +2,42 @@
 // captured values. Only compiler-generated targets can be called.
 use super::*;
 impl P {
-    pub fn callback_type(&mut self) -> R<String> {
-        let mut args = vec![];
-        if !self.eat("||") {
+    // A callback can itself take or return callbacks. Read complete types
+    // before consuming each delimiter, including adjacent opening bars.
+    pub fn callback_parts(&mut self) -> R<(Vec<String>, String)> {
+        let double = self.eat("||");
+        if !double {
             self.need("|")?;
-            loop {
+        }
+        self.callback_body(double)
+    }
+    fn callback_body(&mut self, second_bar: bool) -> R<(Vec<String>, String)> {
+        let mut args = vec![];
+        // In ||->T the second bar closes the list. In ||T|->U|->V it
+        // opens the first argument's type. A third bar may close that type.
+        let empty = if second_bar {
+            self.at(0) == "->"
+        } else {
+            self.at(1) == "->" && self.eat("|")
+        };
+        if !empty {
+            args.push(if second_bar {
+                let (params, ret) = self.callback_body(false)?;
+                format!("|{}|->{ret}", params.join(","))
+            } else {
+                self.parsed_type()?
+            });
+            while self.eat(",") {
                 args.push(self.parsed_type()?);
-                if self.eat("|") {
-                    break;
-                }
-                self.need(",")?;
             }
+            self.need("|")?;
         }
         self.need("->")?;
-        Ok(format!("|{}|->{}", args.join(","), self.parsed_type()?))
+        Ok((args, self.parsed_type()?))
+    }
+    pub fn callback_type(&mut self) -> R<String> {
+        let (args, output) = self.callback_parts()?;
+        Ok(format!("|{}|->{output}", args.join(",")))
     }
     pub fn parsed_type(&mut self) -> R<String> {
         if matches!(self.at(0), "|" | "||") {
@@ -56,11 +78,7 @@ impl P {
         Ok(env)
     }
     pub fn call_closure(&mut self, key: &str) -> R<String> {
-        let signature = self.types[key].clone();
-        let (inputs, output) = signature[1..]
-            .split_once("|->")
-            .ok_or("invalid closure signature")?;
-        let params: Vec<_> = inputs.split(',').filter(|s| !s.is_empty()).collect();
+        let (params, output) = scan(&self.types[key])?.callback_parts()?;
         let env = self.load(key);
         self.use_place(&env, false)?;
         let tag = self.rt("index", &[&env, "0"]);
@@ -98,7 +116,7 @@ impl P {
         let result = self.val(&format!(
             "call i64 @apply(i64 {tag}, i64 {env}, i64 {input})"
         ));
-        self.types.insert(result.clone(), output.into());
+        self.types.insert(result.clone(), output);
         Ok(result)
     }
     pub fn captured_block(

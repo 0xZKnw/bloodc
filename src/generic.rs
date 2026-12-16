@@ -36,6 +36,17 @@ fn type_args(ts: &[Tok]) -> R<(Vec<String>, usize)> {
             }
             "<" => depth += 1,
             ">" => depth -= 1,
+            "|" | "||" => {
+                // A bar immediately before an arrow closes the parameter list.
+                depth += s.len();
+                if ts.get(i + 1).is_some_and(|t| t.0 == "->") {
+                    depth = depth.checked_sub(2).ok_or("invalid callback type")?;
+                }
+                if depth > 32 {
+                    return Err("generic nesting limit".into());
+                }
+            }
+            "->" if matches!(ts[i - 1].0.as_str(), "|" | "||") => (),
             "." | "," => (),
             _ if s.is_empty()
                 || !s
@@ -110,17 +121,13 @@ impl Generics {
                     ));
                 }
             }
-        } else if let (Some((f, ret)), Some((a, out))) =
-            (formal.split_once("|->"), actual.split_once("|->"))
-        {
-            for (p, t) in f
-                .trim_start_matches('|')
-                .split(',')
-                .zip(a.trim_start_matches('|').split(','))
-            {
+        } else if formal.starts_with('|') && actual.starts_with('|') {
+            let (params, ret) = scan(formal)?.callback_parts()?;
+            let (args, out) = scan(actual)?.callback_parts()?;
+            for (p, t) in params.iter().zip(&args) {
                 self.infer(p, t, vars, bound)?;
             }
-            self.infer(ret, out, vars, bound)?;
+            self.infer(&ret, &out, vars, bound)?;
         } else if let Some((base, _)) = formal.split_once('<') {
             let outer = scan(formal)?.t;
             let (params, _) = type_args(
@@ -189,6 +196,48 @@ impl P {
         }
         self.specialize(&name, args, 0)
     }
+    fn validate_argument(&self, arg: &str, depth: usize) -> R<()> {
+        if depth > 32 {
+            return Err("generic nesting limit".into());
+        }
+        if arg.starts_with('|') {
+            let mut parser = scan(arg)?;
+            let (inputs, output) = parser.callback_parts()?;
+            if !parser.at(0).is_empty() {
+                return Err("invalid callback type".into());
+            }
+            for ty in inputs.iter().chain([&output]) {
+                self.validate_argument(ty, depth + 1)?;
+            }
+            return Ok(());
+        }
+        if let Some((base, _)) = arg.split_once('<') {
+            let ts = scan(&arg[base.len()..])?.t;
+            let (params, consumed) = type_args(&ts)?;
+            if consumed + 1 != ts.len() || !matches!(base, "Vec" | "Option" | "Result") {
+                return Err(format!("invalid type argument {arg}"));
+            }
+            let expected = if base == "Result" { 2 } else { 1 };
+            if params.len() != expected {
+                return Err(format!("{base}: expected {expected} type arguments"));
+            }
+            for ty in params {
+                self.validate_argument(&ty, depth + 1)?;
+            }
+            return Ok(());
+        }
+        if Scalar::parse(arg).is_none()
+            && !matches!(arg, "Ordering")
+            && !self.records.contains_key(arg)
+            && !self.enums.contains(arg)
+            && !self.generics.instances.contains_key(arg)
+            && !self.aliases.contains_key(arg)
+            && !arg.starts_with("std.")
+        {
+            return Err(format!("unknown type argument {arg}"));
+        }
+        Ok(())
+    }
     fn specialize(&mut self, name: &str, args: Vec<String>, depth: usize) -> R<String> {
         let key = (name.to_owned(), args);
         if let Some(symbol) = self.generics.cache.get(&key) {
@@ -212,17 +261,7 @@ impl P {
             }
             let mut tokens = scan(arg)?.t;
             tokens.pop();
-            let ty = arg.split('<').next().unwrap();
-            if Scalar::parse(ty).is_none()
-                && !matches!(ty, "Vec" | "Option" | "Result" | "Ordering")
-                && !self.records.contains_key(ty)
-                && !self.enums.contains(ty)
-                && !self.generics.instances.contains_key(ty)
-                && !self.aliases.contains_key(ty)
-                && !ty.starts_with("std.")
-            {
-                return Err(format!("unknown type argument {arg}"));
-            }
+            self.validate_argument(arg, 0)?;
             if self.generics.instances.contains_key(arg) {
                 tokens = vec![(arg.clone(), 0)]
             }
