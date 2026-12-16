@@ -19,7 +19,7 @@ fn linker() -> R<std::path::PathBuf> {
 pub fn build(ir: &str, names: &str, check: bool) -> R<()> {
     fs::create_dir_all("target").map_err(|e| e.to_string())?;
     fs::write("target/program.wasm.ll", ir).map_err(|e| e.to_string())?;
-    let status = Command::new("clang")
+    let status = Command::new(std::env::var_os("WASM_CC").unwrap_or_else(|| "clang".into()))
         .args([
             "--target=wasm32-unknown-unknown",
             "-Wno-override-module",
@@ -33,7 +33,9 @@ pub fn build(ir: &str, names: &str, check: bool) -> R<()> {
         .status()
         .map_err(|e| e.to_string())?;
     if !status.success() {
-        return Err("wasm32 compilation failed".into());
+        return Err(
+            "wasm32 compilation failed (set WASM_CC to a Clang with the wasm32 target)".into(),
+        );
     }
     if check {
         return Ok(());

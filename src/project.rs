@@ -83,7 +83,9 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
             if braces != 0 {
                 return Err("unclosed test".into());
             }
-            let mut part = scan("fn main()->u8 {")?.t;
+            // A test is a fallible unit block. A bare return succeeds, and
+            // blood_exit converts a propagated error into a failing status.
+            let mut part = scan("fn main() fails { TestFailure } {")?.t;
             part.pop();
             part.extend_from_slice(&tokens[i + 3..j - 1]);
             part.extend([("0u8".into(), l), ("}".into(), l), ("".into(), l)]);

@@ -44,6 +44,7 @@ impl P {
         let mut outer = P::default();
         macro_rules! swap_locals {
             () => {{
+                std::mem::swap(&mut outer.frame, &mut self.frame);
                 std::mem::swap(&mut outer.types, &mut self.types);
                 std::mem::swap(&mut outer.body, &mut self.body);
                 std::mem::swap(&mut outer.roots, &mut self.roots);

@@ -103,6 +103,9 @@ struct P {
     mutable_args: Vec<String>,
     mut_signatures: HashMap<String, Vec<bool>>,
     mut_calls: Vec<(String, Vec<bool>, usize)>,
+    frame: semantics::Frame,
+    param_types: HashMap<String, Vec<Option<Scalar>>>,
+    typed_calls: Vec<(String, Vec<Option<Value>>, usize)>,
     u32s: BTreeSet<String>,
     aliases: HashMap<String, String>,
     scope: String,
@@ -317,11 +320,15 @@ impl P {
             self.types.insert(k.into(), ty);
         }
         self.vars.insert(k.into());
+        let slot = self.frame.names.get(k).cloned().unwrap_or_else(|| k.into());
+        let k = slot.as_str();
+        self.frame.slots.insert(slot.clone());
         self.root(k, v);
         self.emit(&format!("store i64 {v}, ptr %slot_{k}"))
     }
     fn load(&mut self, k: &str) -> String {
-        let v = self.val(&format!("load i64, ptr %slot_{k}"));
+        let slot = self.frame.names.get(k).map_or(k, String::as_str);
+        let v = self.val(&format!("load i64, ptr %slot_{slot}"));
         if let Some(ty) = self.types.get(k).cloned() {
             self.types.insert(v.clone(), ty);
         }
@@ -460,7 +467,7 @@ impl P {
         Ok(self.rt("concat", &[&x, &v]))
     }
     fn var(&mut self, k: &str) -> String {
-        if self.constants.contains(k) {
+        if self.constants.contains(k) && !self.vars.contains(k) {
             let k = self.constant_names.get(k).map_or(k, String::as_str);
             self.calls.push((k.into(), 0));
             self.val(&format!("call i64 @b_{k}()"))
@@ -470,6 +477,9 @@ impl P {
     }
     /// Precedence climbing with explicit control flow for lazy operators.
     fn value_block(&mut self) -> R<String> {
+        self.scoped(Self::value_body)
+    }
+    fn value_body(&mut self) -> R<String> {
         self.need("{")?;
         loop {
             if self.eat("}") {
@@ -541,19 +551,29 @@ impl P {
         let mut a = vec![];
         let mut resets = vec![];
         let mut modes = vec![];
+        let mut actuals = vec![];
+        let mut borrowed = BTreeSet::new();
         let call_line = self.t[self.i - 1].1;
         while receiver.is_some() || !self.eat(")") {
             let implicit = receiver.is_some();
+            let mut actual = None;
             let (v, mutable) = if let Some(pair) = receiver.take() {
                 pair
             } else {
                 let m = self.eat("mut");
-                (self.expr(0)?, m)
+                let start = self.i;
+                let v = self.expr(0)?;
+                actual = self.scalar(start);
+                (v, m)
             };
+            actuals.push(actual);
             modes.push(mutable);
             if mutable {
                 let cell = self.rt("ref", &[&v]);
                 if let Some(loc) = self.store.get(&v).cloned() {
+                    if loc.0 == "var" && !borrowed.insert(loc.1.clone()) {
+                        return Err(format!("multiple mutable arguments refer to {}", loc.1));
+                    }
                     resets.push((cell.clone(), loc));
                 } else if !self.types.contains_key(&v) {
                     return Err("mutable location".into());
@@ -584,6 +604,7 @@ impl P {
             a.insert(0, id);
             format!("dispatch_{z}")
         } else {
+            self.typed_calls.push((z.clone(), actuals, call_line));
             self.calls.push((z.clone(), a.len()));
             self.mut_calls.push((z.clone(), modes, call_line));
             format!("b_{z}")
@@ -613,6 +634,9 @@ impl P {
         Ok(result)
     }
     fn expr(&mut self, min: u8) -> R<String> {
+        self.expression(min, false)
+    }
+    fn expression(&mut self, min: u8, negated: bool) -> R<String> {
         let mut z = self.take()?;
         if z.as_bytes()[0].is_ascii_digit() {
             z = z.replace('_', "")
@@ -687,7 +711,7 @@ impl P {
                 }
             }
             "-" => {
-                let a = self.expr(9)?;
+                let a = self.expression(9, true)?;
                 self.rt("neg", &[&a])
             }
             _ if z.as_bytes()[0].is_ascii_digit()
@@ -1036,13 +1060,14 @@ impl P {
                 ch.as_bytes()[0].to_string()
             }
             _ if z.as_bytes()[0].is_ascii_digit() => {
-                let digits = z.split(['u', 'i']).next().unwrap();
-                let n = if let Some(hex) = digits.strip_prefix("0x") {
-                    u64::from_str_radix(hex, 16)
-                } else {
-                    digits.parse::<u64>()
+                let (n, kind) = semantics::integer(&z)?;
+                if let Some(ty) = kind {
+                    ty.check(Some(Value::Integer(if negated {
+                        -(n as i128)
+                    } else {
+                        n as i128
+                    })))?;
                 }
-                .map_err(|_| "integer literal")?;
                 if n > i64::MAX as u64 {
                     self.rt("uint", &[&n.to_string()])
                 } else {
@@ -1973,6 +1998,9 @@ impl P {
         self.label(&dead)
     }
     fn block(&mut self, tail: bool) -> R<()> {
+        self.scoped(|p| p.block_body(tail))
+    }
+    fn block_body(&mut self, tail: bool) -> R<()> {
         self.need("{")?;
         while !self.eat("}") {
             self.stmt(tail)?;
@@ -2520,21 +2548,31 @@ impl P {
             return Ok(());
         }
         if self.eat("return") {
+            let start = self.i;
             let v = if matches!(self.at(0), "}" | "," | ";") {
                 "0".into()
             } else {
                 self.expr(0)?
             };
+            if self.frame.result.is_some() && self.i == start {
+                return Err("missing return value".into());
+            }
+            self.expect_scalar(start, self.frame.result)?;
             self.ret(&v);
             return Ok(());
         }
         if self.eat("fail") {
+            if self.frame.infallible.as_ref() == Some(&self.catch) {
+                return Err("unhandled fail requires a fails clause or a local try".into());
+            }
             let e = self.expr(0)?;
             self.abort(&e);
             return Ok(());
         }
         let mut lhs = None;
         let mut bytes = false;
+        let mut declared = None;
+        let mut binding = false;
         if self.eat("let") {
             self.eat("mut");
             if self.eat("(") {
@@ -2618,11 +2656,9 @@ impl P {
                 }
                 return Ok(());
             }
+            binding = true;
             if self.eat(":") {
-                if self.at(0) == "u32" {
-                    self.u32s.insert(name.clone());
-                }
-                self.types.insert(name.clone(), self.type_name(0));
+                declared = Some(self.type_name(0));
                 bytes = self.at(0) == "Vec" && self.at(2) == "u8";
                 self.ty()?
             }
@@ -2639,12 +2675,16 @@ impl P {
         }
         if self.at(0) == "try" && self.at(1) == "{" {
             self.i += 1;
+            if binding {
+                let name = lhs.as_deref().ok_or("missing binding")?;
+                self.declare(name, declared);
+            }
             return self.try_block(tail, lhs);
         }
+        let start = self.i;
         let v = if self.type_name(0) == "std.Default.default" {
-            let ty = lhs
+            let ty = declared
                 .as_ref()
-                .and_then(|name| self.types.get(name))
                 .ok_or("default needs an explicit type")?
                 .clone();
             let local = format!("{}.{ty}", self.scope);
@@ -2673,10 +2713,7 @@ impl P {
             && self.at(0) == "Vec"
             && self.at(2) == "filled"
             && self.at(3) == "("
-            && lhs
-                .as_ref()
-                .and_then(|k| self.types.get(k))
-                .is_some_and(|ty| ty.starts_with("Vec<"))
+            && declared.as_ref().is_some_and(|ty| ty.starts_with("Vec<"))
         {
             self.i += 4;
             let args = self.args()?;
@@ -2691,6 +2728,10 @@ impl P {
             self.expr(0)?
         };
         if let Some(k) = lhs {
+            self.expect_scalar(start, declared.as_deref().and_then(Scalar::parse))?;
+            if binding {
+                self.declare(&k, declared);
+            }
             let v = if self.u32s.contains(&k) {
                 self.rt("to_u32", &[&v])
             } else {
@@ -2702,6 +2743,7 @@ impl P {
             "=" | "+=" | "-=" | "/=" | "*=" | "|=" | "&=" | "^="
         ) {
             let op = self.take()?;
+            let rhs_start = self.i;
             let rhs = self.expr(0)?;
             let val = if op == "=" {
                 rhs
@@ -2720,6 +2762,10 @@ impl P {
             };
             let (m, a, b) = self.store.get(&v).ok_or("assignment target")?.clone();
             if m == "var" {
+                self.expect_scalar(
+                    rhs_start,
+                    self.types.get(&a).and_then(|ty| Scalar::parse(ty)),
+                )?;
                 let val = if self.u32s.contains(&a) {
                     self.rt("to_u32", &[&val])
                 } else {
@@ -2730,11 +2776,22 @@ impl P {
                 self.rt(&m, &[&a, &b, &val]);
             }
         } else if tail && self.at(0) == "}" {
+            self.expect_scalar(start, self.frame.result)?;
             self.ret(&v)
         }
         Ok(())
     }
+    fn declare(&mut self, name: &str, ty: Option<String>) {
+        self.bind_local(name);
+        if let Some(ty) = ty {
+            if ty == "u32" {
+                self.u32s.insert(name.into());
+            }
+            self.types.insert(name.into(), ty);
+        }
+    }
     fn start(&mut self) {
+        self.frame = semantics::Frame::default();
         self.types.clear();
         self.callbacks.clear();
         self.vars.clear();
@@ -2749,6 +2806,8 @@ impl P {
     }
     /// Hoist local storage to function entry, including loop temporaries.
     fn finish(&mut self, k: &str, args: Vec<String>) -> R<()> {
+        self.param_types
+            .insert(k.into(), std::mem::take(&mut self.frame.params));
         self.mut_signatures.insert(
             k.into(),
             args.iter().map(|x| self.mutable_args.contains(x)).collect(),
@@ -2802,7 +2861,7 @@ impl P {
             }
             self.out += "call void @bc_collect()\n";
         }
-        for v in &self.vars {
+        for v in &self.frame.slots {
             self.out += &format!("%slot_{v} = alloca i64\nstore i64 0, ptr %slot_{v}\n")
         }
         self.out += &self.body;
@@ -2892,7 +2951,11 @@ impl P {
                 } else {
                     self.save(&k, &format!("%arg_{k}"))
                 }
+                if k != "_" && args.contains(&k) {
+                    return Err(format!("duplicate parameter {k}"));
+                }
                 let ty = self.type_name(1);
+                self.frame.params.push(Scalar::parse(&ty));
                 self.types.insert(k.clone(), ty);
                 if self.at(1) == "u32" {
                     self.u32s.insert(k.clone());
@@ -2917,9 +2980,14 @@ impl P {
             }
             let value = self.eat("->");
             if value {
+                self.frame.result = Scalar::parse(self.at(0));
                 self.ty()?
             }
+            self.frame.infallible = Some(self.catch.clone());
             while self.eat("needs") || self.eat("fails") || self.eat("from") {
+                if self.t[self.i - 1].0 == "fails" && self.at(1) != "}" {
+                    self.frame.infallible = None;
+                }
                 self.skip("{", "}")?
             }
             while self.eat("requires") {
@@ -2940,6 +3008,8 @@ impl P {
         Ok(())
     }
 }
+mod semantics;
+use semantics::{Scalar, Value};
 mod closure;
 mod layer;
 mod project;
@@ -3021,6 +3091,16 @@ fn build() -> R<()> {
             return Err(format!(
                 "line {line}: mut arguments do not match signature of {name}"
             ));
+        }
+    }
+    for (name, actuals, line) in &p.typed_calls {
+        if let Some(params) = p.param_types.get(name) {
+            for (i, (ty, actual)) in params.iter().zip(actuals).enumerate() {
+                if let Some(ty) = ty {
+                    ty.check(*actual)
+                        .map_err(|e| format!("line {line}: {name} argument {}: {e}", i + 1))?;
+                }
+            }
         }
     }
     if !libmode && !p.functions.contains_key("main") {

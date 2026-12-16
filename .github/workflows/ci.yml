@@ -17,16 +17,16 @@ jobs:
       RUSTUP_TOOLCHAIN: 1.98.1
       CARGO_FLAGS: --features=clang
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: anomalyco/casket
           ref: 2dc1267975c26dcd78a2da62bdadfa6eb940063d
           path: target/upstream-casket
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: anomalyco/thermite
           ref: cdf23f6282a770307c2e441a2bddd00e19e9dbf6
@@ -46,6 +46,13 @@ jobs:
           cargo clippy --locked --manifest-path rt/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
           cargo test --locked --features clang
           cargo test --locked --manifest-path rt/Cargo.toml
+      - name: Select a Clang with the WebAssembly backend
+        if: runner.os == 'macOS'
+        run: |
+          if ! grep -q wasm32 < <(clang --print-targets); then
+            brew list --versions llvm >/dev/null || brew install llvm
+            echo "WASM_CC=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
+          fi
       - name: Check native programs and Hex modules
         run: make test corpus extensions wasm-test
       - name: Check Thermite and PsychoScript
@@ -67,7 +74,7 @@ jobs:
       RUSTUP_TOOLCHAIN: 1.98.1
       HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Install native build dependencies

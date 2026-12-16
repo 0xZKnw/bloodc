@@ -1,0 +1,219 @@
+// Facts that are unambiguous before overload and generic resolution.
+// Unknown types stay unknown, including nominal aliases and option payloads.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scalar {
+    Int(bool, u8),
+    Float,
+    Bool,
+    Str,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Value {
+    Typed(Scalar),
+    Integer(i128),
+}
+
+fn fits(n: i128, signed: bool, bits: u8) -> bool {
+    if !matches!(bits, 8 | 16 | 32 | 64) {
+        return false;
+    }
+    let limit = 1_i128 << (bits - u8::from(signed));
+    n < limit && n >= if signed { -limit } else { 0 }
+}
+
+impl Scalar {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "bool" => Some(Self::Bool),
+            "str" => Some(Self::Str),
+            "f32" | "f64" => Some(Self::Float),
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => {
+                Some(Self::Int(name.starts_with('i'), name[1..].parse().ok()?))
+            }
+            _ => None,
+        }
+    }
+    fn label(self) -> String {
+        match self {
+            Self::Int(s, bits) => format!("{}{bits}", if s { 'i' } else { 'u' }),
+            Self::Bool => "bool".into(),
+            Self::Str => "str".into(),
+            Self::Float => "float".into(),
+        }
+    }
+    pub fn check(self, actual: Option<Value>) -> R<()> {
+        let got = match actual {
+            None => return Ok(()),
+            Some(Value::Typed(ty)) if ty == self => return Ok(()),
+            Some(Value::Typed(ty)) => ty.label(),
+            Some(Value::Integer(n)) => match self {
+                Self::Int(s, b) if fits(n, s, b) => return Ok(()),
+                Self::Int(..) => return Err(format!("{n} out of range for {}", self.label())),
+                Self::Float => return Ok(()),
+                _ => "integer".into(),
+            },
+        };
+        Err(format!("expected {}, found {got}", self.label()))
+    }
+}
+
+pub fn integer(text: &str) -> R<(u64, Option<Scalar>)> {
+    let split = text.find(['i', 'u']).unwrap_or(text.len());
+    let (digits, suffix) = text.split_at(split);
+    let kind = if suffix.is_empty() {
+        None
+    } else {
+        Some(Scalar::parse(suffix).ok_or_else(|| format!("invalid integer suffix {suffix}"))?)
+    };
+    let n = if let Some(hex) = digits.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16)
+    } else {
+        digits.parse::<u64>()
+    }
+    .map_err(|_| "invalid integer literal")?;
+    Ok((n, kind))
+}
+
+#[derive(Default)]
+pub struct Frame {
+    pub result: Option<Scalar>,
+    pub infallible: Option<String>,
+    pub params: Vec<Option<Scalar>>,
+    pub slots: BTreeSet<String>,
+    pub names: HashMap<String, String>,
+    bindings: Vec<Binding>,
+}
+
+struct Binding {
+    name: String,
+    previous: Option<String>,
+    visible: bool,
+    ty: Option<String>,
+    u32: bool,
+}
+
+impl P {
+    pub fn bind_local(&mut self, name: &str) {
+        let slot = format!("{name}.{}", self.id());
+        let previous = self.frame.names.insert(name.into(), slot);
+        self.frame.bindings.push(Binding {
+            name: name.into(),
+            previous,
+            visible: self.vars.contains(name),
+            ty: self.types.remove(name),
+            u32: self.u32s.remove(name),
+        });
+    }
+
+    pub fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let mark = self.frame.bindings.len();
+        let value = f(self)?;
+        for binding in self.frame.bindings.drain(mark..).rev() {
+            let Binding {
+                name,
+                previous,
+                visible,
+                ty,
+                u32,
+            } = binding;
+            self.frame.names.remove(&name);
+            if let Some(slot) = previous {
+                self.frame.names.insert(name.clone(), slot);
+            }
+            if !visible {
+                self.vars.remove(&name);
+            }
+            self.types.remove(&name);
+            if let Some(t) = ty {
+                self.types.insert(name.clone(), t);
+            }
+            self.u32s.remove(&name);
+            if u32 {
+                self.u32s.insert(name);
+            }
+        }
+        Ok(value)
+    }
+
+    // Only classify a whole atomic expression. In particular, never infer the
+    // type of a comparison from its first operand.
+    pub fn scalar(&self, start: usize) -> Option<Value> {
+        let mut tokens = &self.t[start..self.i];
+        while tokens.len() >= 3 && tokens[0].0 == "(" && tokens.last()?.0 == ")" {
+            tokens = &tokens[1..tokens.len() - 1];
+        }
+        let (negative, name) = match tokens {
+            [(name, _)] => (false, name),
+            [(minus, _), (name, _)] if minus == "-" => (true, name),
+            _ => return None,
+        };
+        let ty = match name.as_str() {
+            "true" | "false" => Scalar::Bool,
+            t if t.starts_with('"') => Scalar::Str,
+            t if t.as_bytes().first()?.is_ascii_digit() => {
+                let t = t.replace('_', "");
+                if !t.starts_with("0x")
+                    && (t.contains(['.', 'e', 'E']) || t.ends_with("f32") || t.ends_with("f64"))
+                {
+                    Scalar::Float
+                } else {
+                    let (n, kind) = integer(&t).ok()?;
+                    if let Some(ty) = kind {
+                        ty
+                    } else {
+                        return Some(Value::Integer(if negative {
+                            -(n as i128)
+                        } else {
+                            n as i128
+                        }));
+                    }
+                }
+            }
+            t => Scalar::parse(self.types.get(t)?)?,
+        };
+        Some(Value::Typed(ty))
+    }
+
+    pub fn expect_scalar(&self, start: usize, ty: Option<Scalar>) -> R<()> {
+        if let Some(expected) = ty {
+            expected.check(self.scalar(start))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn literal_domain() {
+    let n: i128 = kani::any();
+    macro_rules! check {
+        ($signed:ty,$unsigned:ty,$bits:expr) => {
+            assert_eq!(fits(n, true, $bits), <$signed>::try_from(n).is_ok());
+            assert_eq!(fits(n, false, $bits), <$unsigned>::try_from(n).is_ok());
+        };
+    }
+    check!(i8, u8, 8);
+    check!(i16, u16, 16);
+    check!(i32, u32, 32);
+    check!(i64, u64, 64);
+    kani::cover!(n == i64::MIN as i128);
+    kani::cover!(n == u64::MAX as i128 + 1);
+}
+
+#[test]
+fn integer_boundaries() {
+    for bits in [8, 16, 32, 64] {
+        for signed in [true, false] {
+            let max = (1_i128 << (bits - u8::from(signed))) - 1;
+            let min = if signed { -max - 1 } else { 0 };
+            assert!(fits(min, signed, bits) && fits(max, signed, bits));
+            assert!(!fits(min - 1, signed, bits) && !fits(max + 1, signed, bits));
+        }
+    }
+    assert!(integer("0xffffffffffffffffu64").is_ok());
+    assert!(integer("18446744073709551616").is_err());
+    assert!(integer("1u8i8").is_err());
+}

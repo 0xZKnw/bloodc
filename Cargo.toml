@@ -8,3 +8,6 @@ serde_json="=1.0.140"
 
 [features]
 clang=[]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -21,6 +21,14 @@ fn scoped() -> u64 {
 }
 
 pub fn main() -> u8 {
+    assert boundaries(-128i8, 0xffu8)
+    let local:u8 = 3
+    { let local:u8 = local + 1 assert local == 4; }
+    assert local == 3
+    shadow(mut local)
+    assert local == 4
+    let minimum:i64 = -9223372036854775808i64
+    assert minimum < 0
     let stack = Stack { frames: [], buckets: Vec.filled(3, -1i32) }
     stack.frames.clear()
     stack.frames.push(Frame { value: 12345 })
@@ -59,4 +67,13 @@ pub fn main() -> u8 {
     assert units.len() == 3
     assert units[0] == 233 && units[1] == 55357 && units[2] == 56832
     0u8
+}
+
+fn boundaries(lo:i8, hi:u8) -> bool { lo == -128 && hi == 255 }
+fn shadow(mut outer:u8) {
+    {
+        let outer:str = "inner"
+        assert outer == "inner"
+    }
+    outer += 1
 }
