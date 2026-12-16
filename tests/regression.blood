@@ -202,7 +202,9 @@ fn check_places() -> u8 {
 struct NotReady { code:u8 }
 struct Offline { code:u8 }
 fn network_state() -> u8 fails { NotReady, Offline } {
-    fail Offline { code:42 }
+    let state:Option<u8> = .None
+    let error = Offline { code:42 }
+    match state { .Some(n) => n, .None => fail error.clone() }
 }
 
 fn recover() -> u8 {

@@ -371,6 +371,11 @@ impl P {
             | "to_u32" | "len" => self.unrooted(&call),
             _ => self.val(&call),
         };
+        if op == "clone" {
+            if let Some(ty) = self.types.get(a[0]).cloned() {
+                self.types.insert(result.clone(), ty);
+            }
+        }
         if op == "index" {
             if let Some(ty) = self
                 .types
@@ -448,6 +453,29 @@ impl P {
         let ok = self.id();
         self.branch(&err, &self.catch.clone(), &ok);
         self.label(&ok)
+    }
+    fn fail_expr(&mut self) -> R<()> {
+        if self.frame.infallible.as_ref() == Some(&self.catch) {
+            return Err("unhandled fail requires a fails clause or a local try".into());
+        }
+        let mut ty = self.type_name(0);
+        if let Some((base, _)) = ty.rsplit_once('.') {
+            if self.enums.contains(base) {
+                ty = base.to_owned();
+            }
+        }
+        if self.records.contains_key(&ty) || self.enums.contains(&ty) {
+            self.check_failure(&ty)?;
+        }
+        let mut e = self.expr(0)?;
+        if let Some(Value::Record(name)) = self.types.get(&e).and_then(|ty| self.known_type(ty)) {
+            self.check_failure(&name)?;
+            let tag = self.lit(&name);
+            e = self.rt("clone", &[&e]);
+            self.put(&e, "@tag", &tag);
+        }
+        self.abort(&e);
+        Ok(())
     }
     fn abort(&mut self, e: &str) {
         self.rt("fail", &[e]);
@@ -1139,8 +1167,7 @@ impl P {
                         self.ret(&v);
                         "0".into()
                     } else if self.eat("fail") {
-                        let v = self.expr(0)?;
-                        self.abort(&v);
+                        self.fail_expr()?;
                         "0".into()
                     } else {
                         self.expr(0)?
@@ -2850,28 +2877,8 @@ impl P {
             return Ok(());
         }
         if self.eat("fail") {
-            if self.frame.infallible.as_ref() == Some(&self.catch) {
-                return Err("unhandled fail requires a fails clause or a local try".into());
-            }
-            let mut ty = self.type_name(0);
-            if let Some((base, _)) = ty.rsplit_once('.') {
-                if self.enums.contains(base) {
-                    ty = base.to_owned();
-                }
-            }
-            if self.records.contains_key(&ty) || self.enums.contains(&ty) {
-                self.check_failure(&ty)?;
-            }
-            let mut e = self.expr(0)?;
-            if let Some(Value::Record(name)) = self.types.get(&e).and_then(|ty| self.known_type(ty))
-            {
-                self.check_failure(&name)?;
-                let tag = self.lit(&name);
-                e = self.rt("clone", &[&e]);
-                self.put(&e, "@tag", &tag);
-            }
+            self.fail_expr()?;
             self.frame.terminated = true;
-            self.abort(&e);
             return Ok(());
         }
         let mut lhs = None;
