@@ -1,5 +1,6 @@
 """Build and smoke-test Thermite, its benchmarks and the PsychoScript ABI."""
 import ctypes as c
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -59,6 +60,14 @@ def main():
         assert destroyed["serial"] > applied["serial"] and not file.exists()
         assert json.loads(run("status"))["resources"] == 0
         assert json.loads(execute("psychoscript", "--eval", "return 6*7"))["value"] == 42
+
+        # The build plugin calculates cache keys using signed JS bitwise operators.
+        sha = (fixtures / "plugins/build/lib/sha256.js").read_text()
+        sha = sha.replace("export function sha256", "function sha256")
+        for text in ("abc", "0123456789" * 17):
+            expr = f"{sha}\nreturn sha256({json.dumps(text)})"
+            value = json.loads(execute("psychoscript", "--eval", expr))["value"]
+            assert value == hashlib.sha256(text.encode()).hexdigest()
 
         expr = "return new URL('/a?x=3', 'https://example.test/').href"
         assert json.loads(execute("psychoscript", "--eval", expr))["value"] == "https://example.test/a?x=3"

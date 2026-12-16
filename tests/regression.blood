@@ -62,7 +62,43 @@ fn test_options() -> u8 {
     0u8
 }
 
+enum DownloadFailure {
+    Status { code: u16 },
+    Transport { code: u16 },
+}
+
+fn unavailable() -> u16 fails { DownloadFailure } {
+    fail DownloadFailure.Transport { code: 9u16 }
+}
+
+fn test_patterns() -> u8 {
+    let code: u16 = try { unavailable()? } catch {
+        DownloadFailure.Status { code } => 0u16,
+        DownloadFailure.Transport { code } => code,
+    }
+    assert code == 9
+    let result: Result<bool, str> = .Ok(false)
+    let answer: u8 = match result {
+        .Err(_) => 1u8,
+        .Ok(true) => 2u8,
+        .Ok(false) => 3u8,
+    }
+    assert answer == 3
+    0u8
+}
+
 pub fn main() -> u8 {
+    assert test_patterns() == 0
+    let negative: i32 = -1i32
+    assert (negative | 0i32).to_f64() == -1.0
+    assert (negative & -2i32) == -2
+    negative ^= 1i32
+    assert negative == -2
+    assert (~negative) == 1
+    assert (~0i32) == -1
+    assert (~0u8) == 255
+    assert (~0u32) == 4294967295u32
+    assert (~0u64) == 18446744073709551615u64
     assert test_options() == 0
     assert test_shared() == 0
     assert execute_plan(attributes(20)) == 42

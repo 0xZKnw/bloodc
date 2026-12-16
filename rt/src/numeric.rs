@@ -36,6 +36,41 @@ pub fn bits(v: V) -> u64 {
     integer(v).expect("integer required") as u64
 }
 
+// Keep sign extension through the operation. Converting both inputs to u64
+// first would turn a negative result into a large positive float on conversion.
+fn combine(op: &str, a: i128, b: i128) -> i128 {
+    match op {
+        "&" => a & b,
+        "|" => a | b,
+        "^" => a ^ b,
+        _ => unreachable!(),
+    }
+}
+
+pub fn bitwise(op: &str, a: V, b: V) -> io::Result<V> {
+    let a = integer(a).ok_or(io::ErrorKind::InvalidInput)?;
+    let b = integer(b).ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(int(combine(op, a, b)))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn bitwise_signedness() {
+    let a: i64 = kani::any();
+    let b: i64 = kani::any();
+    macro_rules! check {
+        ($op:tt) => {
+            assert_eq!(combine(stringify!($op), a as i128, b as i128), (a $op b) as i128);
+            assert_eq!(combine(stringify!($op), a as u64 as i128, b as u64 as i128),
+                ((a as u64) $op (b as u64)) as i128);
+        };
+    }
+    check!(&);
+    check!(|);
+    check!(^);
+    kani::cover!(a < 0 && b > 0);
+}
+
 pub fn arithmetic(op: &str, a: V, b: V) -> io::Result<V> {
     if let (Some(x), Some(y)) = (integer(a), integer(b)) {
         return Ok(match op {

@@ -82,6 +82,19 @@ fn head(args: V) -> io::Result<V> {
 fn error(tag: &str) -> V {
     set(obj(), "@tag", string(format!("http.FetchError.{tag}")))
 }
+fn network_error(e: &io::Error) -> V {
+    // Keep connection failures portable for clients that match Linux errno values.
+    let code = match e.kind() {
+        io::ErrorKind::ConnectionRefused => 111,
+        io::ErrorKind::ConnectionReset => 104,
+        io::ErrorKind::NetworkUnreachable => 101,
+        io::ErrorKind::HostUnreachable => 113,
+        _ => e.raw_os_error().unwrap_or_default(),
+    };
+    let kind = set(obj(), "code", int(code as i128));
+    let err = set(set(obj(), "kind", kind), "message", string(e.to_string()));
+    raise(set(error("Network"), "err", err))
+}
 fn fetch(req: V, roots: V) -> io::Result<V> {
     let raw = get(req, "url");
     let Ok(uri) = parsed(&text(raw)) else {
@@ -119,6 +132,10 @@ fn fetch(req: V, roots: V) -> io::Result<V> {
         .into();
     let mut response = match agent.run(request) {
         Ok(r) => r,
+        Err(ureq::Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            return Ok(raise(error("Short")));
+        }
+        Err(ureq::Error::Io(e)) => return Ok(network_error(&e)),
         Err(ureq::Error::Timeout(_)) => return Ok(raise(error("Timeout"))),
         Err(ureq::Error::HostNotFound) => return Ok(raise(error("NoAddress"))),
         Err(e @ (ureq::Error::Tls(_) | ureq::Error::Rustls(_))) => {
@@ -138,13 +155,20 @@ fn fetch(req: V, roots: V) -> io::Result<V> {
     }
     let limit = get(req, "max_bytes");
     let mut data = vec![];
-    response
+    let read = response
         .body_mut()
         .as_reader()
         .take(limit.saturating_add(1))
-        .read_to_end(&mut data)?;
+        .read_to_end(&mut data);
     if data.len() as V > limit {
         return Ok(raise(set(error("TooLarge"), "limit", limit)));
+    }
+    if let Err(e) = read {
+        return Ok(match e.kind() {
+            io::ErrorKind::TimedOut => raise(error("Timeout")),
+            io::ErrorKind::UnexpectedEof => raise(error("Short")),
+            _ => network_error(&e),
+        });
     }
     let reply = obj();
     set(reply, "headers", string(h));
@@ -193,7 +217,7 @@ fn loopback_redirect_and_body_limit() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/a%2Fb", server.local_addr().unwrap());
     let serving = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for body in [b"abc".as_slice(), b"abc", b"x", b""] {
             let (mut sock, _) = server.accept().unwrap();
             sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut request = Vec::new();
@@ -203,7 +227,8 @@ fn loopback_redirect_and_body_limit() {
                 request.push(byte[0]);
             }
             assert!(request.starts_with(b"GET /a%2Fb HTTP/1.1\r\n"));
-            sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc").unwrap();
+            sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 3\r\nConnection: close\r\n\r\n").unwrap();
+            sock.write_all(body).unwrap();
         }
     });
     let req = set(obj(), "url", string(url));
@@ -225,5 +250,28 @@ fn loopback_redirect_and_body_limit() {
         text(get(with(|s| s.error), "@tag")),
         "http.FetchError.TooLarge"
     );
+    set(req, "max_bytes", 3);
+    for _ in 0..2 {
+        assert_eq!(fetch(req, NONE).unwrap(), NONE);
+        assert_eq!(
+            text(get(call("catch", 0, 0, 0).unwrap(), "@tag")),
+            "http.FetchError.Short"
+        );
+    }
     serving.join().unwrap();
+}
+
+#[test]
+fn connect_errors_preserve_the_network_kind_and_code() {
+    for (kind, code) in [
+        (io::ErrorKind::ConnectionRefused, 111),
+        (io::ErrorKind::ConnectionReset, 104),
+        (io::ErrorKind::NetworkUnreachable, 101),
+        (io::ErrorKind::HostUnreachable, 113),
+    ] {
+        assert_eq!(network_error(&kind.into()), NONE);
+        let error = call("catch", 0, 0, 0).unwrap();
+        assert_eq!(text(get(error, "@tag")), "http.FetchError.Network");
+        assert_eq!(get(get(get(error, "err"), "kind"), "code"), code);
+    }
 }

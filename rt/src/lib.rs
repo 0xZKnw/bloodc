@@ -406,6 +406,14 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         }
         "uint" => int(a as i128),
         "raw" => bits(a),
+        "&" | "|" | "^" => numeric::bitwise(op, a, b)?,
+        "complement" => {
+            let n = integer(a).ok_or(io::ErrorKind::InvalidInput)?;
+            if !matches!(b, 8 | 16 | 32 | 64) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            int(if c == 1 { !n } else { !n & ((1_i128 << b) - 1) })
+        }
         "+" | "-" | "*" | "/" | "%" | "<" | ">" | "<=" | ">=" => numeric::arithmetic(op, a, b)?,
         "eq" => yes(equal(a, b)),
         "error" => with(|s| s.error),

@@ -832,10 +832,25 @@ impl P {
                 obj
             }
             "~" => {
+                let start = self.i;
                 let v = self.expr(10)?;
-                let a = self.rt("raw", &[&v]);
-                let b = self.val(&format!("xor i64 {a}, -1"));
-                self.rt("uint", &[&b])
+                let ty = match self.scalar(start) {
+                    Some(Value::Typed(ty)) => Some(ty),
+                    _ => self.types.get(&v).and_then(|ty| Scalar::parse(ty)),
+                };
+                let (signed, width) = match ty {
+                    Some(Scalar::Int(signed, width)) => (signed, width),
+                    _ => (false, 64),
+                };
+                let result = self.rt(
+                    "complement",
+                    &[&v, &width.to_string(), if signed { "1" } else { "0" }],
+                );
+                self.types.insert(
+                    result.clone(),
+                    format!("{}{width}", if signed { "i" } else { "u" }),
+                );
+                result
             }
             "!" => {
                 let v = self.expr(10)?;
@@ -1962,17 +1977,6 @@ impl P {
                     self.cmp("eq", &v, "0")
                 }
                 ".." => self.rt("range", &[&x, &y]),
-                "&" | "|" | "^" => {
-                    let a = self.rt("raw", &[&x]);
-                    let b = self.rt("raw", &[&y]);
-                    let instr = match op.as_str() {
-                        "&" => "and",
-                        "|" => "or",
-                        _ => "xor",
-                    };
-                    let raw = self.val(&format!("{instr} i64 {a}, {b}"));
-                    self.rt("uint", &[&raw])
-                }
                 _ => self.rt(&op, &[&x, &y]),
             };
         }
@@ -2080,6 +2084,20 @@ impl P {
             }
         }
     }
+    fn match_payload(&mut self, valid: String, key: &str, value: &str) -> String {
+        match key {
+            "true" | "false" => {
+                let bit = if key == "true" { "1" } else { "0" };
+                let equal = self.cmp("eq", value, bit);
+                self.val(&format!("and i64 {valid}, {equal}"))
+            }
+            "_" => valid,
+            _ => {
+                self.save(key, value);
+                valid
+            }
+        }
+    }
     fn enum_prefix(&self) -> Option<(String, usize)> {
         let mut tag = self.at(0).to_owned();
         let mut off = 1;
@@ -2159,12 +2177,13 @@ impl P {
             } else {
                 self.lit(&format!("{tag}.{id}"))
             };
+            let mut valid = self.rt("eq", &[&actual, &expected]);
             if self.eat("(") {
                 let mut i = 0;
                 while !self.eat(")") {
                     let name = self.take()?;
                     let field = self.field(v, &i.to_string());
-                    self.save(&name, &field);
+                    valid = self.match_payload(valid, &name, &field);
                     self.eat(",");
                     i += 1;
                 }
@@ -2178,12 +2197,12 @@ impl P {
                         if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
                             return Err("invalid pattern binding".into());
                         }
-                        self.save(&name, &x);
+                        valid = self.match_payload(valid, &name, &x);
                     }
                     self.eat(",");
                 }
             }
-            return Ok(self.rt("eq", &[&actual, &expected]));
+            return Ok(valid);
         }
 
         if self.eat("_") {
@@ -2209,6 +2228,7 @@ impl P {
             let tag = self.take()?;
             self.need("(")?;
             let expected = self.lit(&tag);
+            let mut valid = self.rt("variant_is", &[v, &expected]);
             let mut i = 0;
             while !self.eat(")") {
                 let key = self.take()?;
@@ -2222,7 +2242,7 @@ impl P {
                     self.i += 4;
                     self.skip("{", "}")?;
                 } else {
-                    self.save(&key, &x);
+                    valid = self.match_payload(valid, &key, &x);
                 }
                 i += 1;
                 if !self.eat(",") {
@@ -2230,24 +2250,25 @@ impl P {
                     break;
                 }
             }
-            return Ok(self.rt("variant_is", &[v, &expected]));
+            return Ok(valid);
         }
         if self.at(0) == "." && !matches!(self.at(1), "None" | "Less" | "Equal" | "Greater") {
             self.i += 1;
             let name = self.take()?;
             let tag = self.lit(&name);
+            let mut valid = self.rt("variant_is", &[v, &tag]);
             if self.eat("{") {
                 while !self.eat("}") {
                     let field = self.take()?;
                     if field != ".." {
                         let value = self.field(v, &field);
                         let key = if self.eat(":") { self.take()? } else { field };
-                        self.save(&key, &value);
+                        valid = self.match_payload(valid, &key, &value);
                     }
                     self.eat(",");
                 }
             }
-            return Ok(self.rt("variant_is", &[v, &tag]));
+            return Ok(valid);
         }
         let k = self.expr(0)?;
         Ok(self.rt("eq", &[v, &k]))
@@ -2284,6 +2305,7 @@ impl P {
         self.need("{")?;
 
         while !self.eat("}") {
+            let variant = self.enum_prefix();
             let pattern = self.type_name(0);
             let gzip = self
                 .type_name(0)
@@ -2296,8 +2318,15 @@ impl P {
                 self.save(&typ, &e);
             }
             let next = self.id();
-            if pattern.starts_with("http.FetchError.") {
-                let tag = self.lit(&pattern);
+            if variant.is_some() || pattern.starts_with("http.FetchError.") {
+                let name = match variant {
+                    Some((owner, _)) if matches!(owner.as_str(), "std.sys.Exit" | "std.Result") => {
+                        typ.clone()
+                    }
+                    Some((owner, _)) => format!("{owner}.{typ}"),
+                    None => pattern,
+                };
+                let tag = self.lit(&name);
                 let actual = self.rt("variant", &[&e]);
                 let valid = self.rt("eq", &[&actual, &tag]);
                 let y = self.id();
@@ -2805,18 +2834,8 @@ impl P {
             let rhs = self.expr(0)?;
             let val = if op == "=" {
                 rhs
-            } else if !matches!(op.as_str(), "|=" | "&=" | "^=") {
-                self.rt(&op[..1], &[&v, &rhs])
             } else {
-                let instr = match op.as_str() {
-                    "|=" => "or",
-                    "^=" => "xor",
-                    _ => "and",
-                };
-                let a = self.rt("raw", &[&v]);
-                let b = self.rt("raw", &[&rhs]);
-                let raw = self.val(&format!("{instr} i64 {a}, {b}"));
-                self.rt("uint", &[&raw])
+                self.rt(&op[..1], &[&v, &rhs])
             };
             let (m, a, b) = self.store.get(&v).ok_or("assignment target")?.clone();
             if m == "var" {
