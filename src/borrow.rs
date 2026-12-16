@@ -75,10 +75,21 @@ impl P {
         }
         Some(place)
     }
-    pub fn reinitialize(&mut self, v: &str) {
+    pub fn alias_origin(&self, start: usize, value: &str) -> Option<Place> {
+        if self.t[start].0 == "move" || self.is_copy(value) {
+            None
+        } else {
+            self.borrowed_place(value)
+        }
+    }
+    pub fn reinitialize(&mut self, v: &str, origin: Option<Place>) {
         if let Some(place) = self.place(v) {
             if place.path.is_empty() {
-                self.frame.origins.remove(&place.slot);
+                if let Some(root) = origin {
+                    self.frame.origins.insert(place.slot.clone(), root);
+                } else {
+                    self.frame.origins.remove(&place.slot);
+                }
             }
             self.frame
                 .moved

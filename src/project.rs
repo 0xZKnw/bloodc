@@ -136,14 +136,21 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
                 }
                 // Record variants with fields so a following if-body cannot
                 // be consumed as a constructor or destructuring pattern.
+                let tags = p.variants.entry(name.clone()).or_default();
                 let mut level = 0;
                 for pair in tokens[j + 1..].windows(2) {
                     match pair[0].0.as_str() {
                         "{" => level += 1,
                         "}" if level <= 1 => break,
                         "}" => level -= 1,
-                        variant if level == 1 && pair[1].0 == "{" => {
-                            p.payloads.insert(format!("{name}.{variant}"));
+                        variant
+                            if level == 1
+                                && variant.starts_with(|c: char| c.is_ascii_uppercase()) =>
+                        {
+                            tags.insert(variant.to_owned());
+                            if pair[1].0 == "{" {
+                                p.payloads.insert(format!("{name}.{variant}"));
+                            }
                         }
                         _ => {}
                     }

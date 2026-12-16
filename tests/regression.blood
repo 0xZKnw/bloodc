@@ -88,6 +88,14 @@ fn test_patterns() -> u8 {
 }
 
 pub fn main() -> u8 {
+    let branch_input="shared"
+    let output=match true {
+        true => consume(move branch_input),
+        false => consume(move branch_input),
+    }
+    assert output=="shared"
+    let limit:u8=if false {0} else if true {255} else {127}
+    assert limit==255
     assert recover() == 42
     assert check_places() == 0
     assert test_patterns() == 0

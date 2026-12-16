@@ -15,7 +15,8 @@ pub enum Scalar {
 pub enum Value {
     Record(String),
     Typed(Scalar),
-    Integer(i128),
+    Integer(i128, i128),
+    Vector(String),
 }
 
 fn fits(n: i128, signed: bool, bits: u8) -> bool {
@@ -52,16 +53,22 @@ impl Scalar {
     pub fn check(self, actual: Option<Value>) -> R<()> {
         let got = match actual {
             None => return Ok(()),
-            Some(Value::Record(name)) => name,
+            Some(Value::Record(name) | Value::Vector(name)) => name,
             Some(Value::Typed(ty)) if ty == self => return Ok(()),
             Some(Value::Typed(Self::Number)) if matches!(self, Self::Int(..) | Self::Float) => {
                 return Ok(())
             }
             Some(Value::Typed(Self::Int(..))) if self == Self::Number => return Ok(()),
             Some(Value::Typed(ty)) => ty.label(),
-            Some(Value::Integer(n)) => match self {
-                Self::Int(s, b) if fits(n, s, b) => return Ok(()),
-                Self::Int(..) => return Err(format!("{n} out of range for {}", self.label())),
+            Some(Value::Integer(lo, hi)) => match self {
+                Self::Int(s, b) => {
+                    for n in [lo, hi] {
+                        if !fits(n, s, b) {
+                            return Err(format!("{n} out of range for {}", self.label()));
+                        }
+                    }
+                    return Ok(());
+                }
                 Self::Float | Self::Number => return Ok(()),
                 _ => "integer".into(),
             },
@@ -92,6 +99,7 @@ pub struct Frame {
     pub pending_errors: HashMap<String, BTreeSet<String>>,
     pub element: Option<Value>,
     pub block_value: Option<Value>,
+    pub branches: HashMap<String, Value>,
     pub origins: HashMap<String, borrow::Place>,
     pub contract: effects::Contract,
     pub propagate: String,
@@ -217,7 +225,7 @@ impl P {
                     if let Some(ty) = kind {
                         ty
                     } else {
-                        return Some(Value::Integer(if negative {
+                        return Some(Value::literal(if negative {
                             -(n as i128)
                         } else {
                             n as i128
@@ -231,12 +239,21 @@ impl P {
     }
 
     pub fn element_type(&self, ty: &str) -> Option<Value> {
-        self.known_type(ty.strip_prefix("Vec<")?.strip_suffix('>')?)
+        let item = ty
+            .strip_prefix("Vec<")
+            .and_then(|s| s.strip_suffix('>'))
+            .or_else(|| ty.strip_prefix('[')?.strip_suffix(']'))?;
+        self.known_type(item)
     }
 
     pub fn known_type(&self, name: &str) -> Option<Value> {
         if let Some(t) = Scalar::parse(name) {
             return Some(Value::Typed(t));
+        }
+        if name.starts_with("Vec<") {
+            return self
+                .element_type(name)
+                .map(|t| Value::Vector(format!("Vec<{}>", t.label())));
         }
         let full = format!("{}.{name}", self.scope);
         let canonical = self
@@ -255,10 +272,12 @@ impl P {
         Ok(())
     }
     pub fn fact(&self, start: usize, v: &str) -> Option<Value> {
-        self.scalar(start).or_else(|| {
-            let ty = self.types.get(v)?;
-            self.known_type(ty)
-        })
+        self.scalar(start)
+            .or_else(|| self.frame.branches.get(v).cloned())
+            .or_else(|| {
+                let ty = self.types.get(v)?;
+                self.known_type(ty)
+            })
     }
 
     pub fn expect_scalar(&self, start: usize, v: &str, ty: Option<Scalar>) -> R<()> {
@@ -287,6 +306,29 @@ fn literal_domain() {
     kani::cover!(n == u64::MAX as i128 + 1);
 }
 
+#[cfg(kani)]
+#[kani::proof]
+fn branch_domain() {
+    let a: i128 = kani::any();
+    let b: i128 = kani::any();
+    let c: i128 = kani::any();
+    let signed: bool = kani::any();
+    let bits: u8 = kani::any();
+    kani::assume(matches!(bits, 8 | 16 | 32 | 64));
+    let pair = Value::join(Some(Value::literal(a)), Some(Value::literal(b))).unwrap();
+    let joined = Value::join(pair, Some(Value::literal(c))).unwrap();
+    let Some(Value::Integer(low, high)) = joined else {
+        panic!("missing range")
+    };
+    let fits_all = fits(a, signed, bits) && fits(b, signed, bits) && fits(c, signed, bits);
+    assert_eq!(
+        fits_all,
+        fits(low, signed, bits) && fits(high, signed, bits)
+    );
+    kani::cover!(fits_all && a < b && b < c);
+    kani::cover!(!fits_all && low < 0 && high > 255);
+}
+
 #[test]
 fn integer_boundaries() {
     for bits in [8, 16, 32, 64] {
@@ -303,10 +345,27 @@ fn integer_boundaries() {
 }
 
 impl Value {
+    pub fn literal(n: i128) -> Self {
+        Self::Integer(n, n)
+    }
+    // Preserve both endpoints until a destination type fixes the integer width.
+    pub fn join(a: Option<Self>, b: Option<Self>) -> R<Option<Self>> {
+        match (a, b) {
+            (Some(Self::Integer(a, b)), Some(Self::Integer(c, d))) => {
+                Ok(Some(Self::Integer(a.min(c), b.max(d))))
+            }
+            (Some(x @ Self::Integer(..)), Some(y)) | (Some(y), Some(x)) => {
+                y.check(Some(x))?;
+                Ok(Some(y))
+            }
+            (x, None) | (None, x) => Ok(x),
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
-            Value::Record(name) => name.clone(),
-            Value::Integer(_) => Scalar::Number.label(),
+            Value::Record(name) | Value::Vector(name) => name.clone(),
+            Value::Integer(..) => Scalar::Number.label(),
             Value::Typed(t) => t.label(),
         }
     }
@@ -327,9 +386,9 @@ impl Value {
     }
     fn kind(self) -> Option<Scalar> {
         match self {
-            Value::Integer(_) => Some(Scalar::Number),
+            Value::Integer(..) => Some(Scalar::Number),
             Value::Typed(t) => Some(t),
-            Value::Record(_) => None,
+            Value::Record(_) | Value::Vector(_) => None,
         }
     }
 }
@@ -338,8 +397,8 @@ pub fn binary(op: &str, left: Option<Value>, right: Option<Value>) -> R<Option<S
     let right_literal = right.clone();
     let b = right.and_then(Value::kind);
     if matches!(op, "+" | "-" | "*" | "/" | "%") {
-        if let (Some(t @ Scalar::Int(..)), Some(Value::Integer(n))) = (a, right_literal) {
-            t.check(Some(Value::Integer(n)))?;
+        if let (Some(t @ Scalar::Int(..)), Some(Value::Integer(lo, hi))) = (a, right_literal) {
+            t.check(Some(Value::Integer(lo, hi)))?;
         }
     }
     match op {

@@ -30,11 +30,11 @@ Le stockage et les archives doivent rester hors du contexte. La copie locale de 
 
 ## État de la branche de développement
 
-Le compilateur vérifie les bornes des littéraux entiers, les types scalaires et les structures connues dans les arguments, les initialisations et les retours. Il contrôle aussi les opérateurs arithmétiques et logiques et les conditions dont le type est connu.
+Le compilateur vérifie les bornes des littéraux entiers, les types scalaires et les structures connues dans les arguments, les initialisations et les retours. Il contrôle aussi les opérateurs arithmétiques et logiques, les conditions, les éléments de vecteurs et les résultats de branches dont les types sont connus. Les bornes des littéraux restent vérifiées quand un entier est choisi par un `if`, un `match` ou un `try`.
 
-Les appels directs sont vérifiés par rapport aux clauses `needs` et `fails`. Les couches de `provide` ont une portée locale. Le compilateur vérifie les erreurs déclarées propagées avec `?` et distingue les traitements locaux par `try` et `??`.
+Les appels directs sont vérifiés par rapport aux clauses `needs` et `fails`. Les couches de `provide` ont une portée locale. Le compilateur vérifie les erreurs déclarées propagées avec `?` et distingue les traitements locaux par `try` et `??`. Si un `catch` couvre seulement une partie des variantes d’une énumération utilisateur, les autres erreurs doivent être propagées ou traitées.
 
-Les emprunts d’un même appel sont comparés par variable, champ et indice. Deux indices dynamiques peuvent désigner le même élément. Une lecture après un `move` explicite d’une valeur non copiable est rejetée dans les chemins suivis. La vérification reste partielle pour les génériques, les alias indirects, les fermetures, les boucles et les appels dynamiques.
+Les emprunts d’un même appel sont comparés par variable, champ et indice. Les alias directs sont suivis lors des déclarations et des réaffectations simples. Deux indices dynamiques peuvent désigner le même élément. Une lecture après un `move` explicite d’une valeur non copiable est rejetée dans les chemins suivis. La vérification reste partielle pour les génériques, les alias indirects, les fermetures, les boucles et les appels dynamiques.
 
 Le compilateur gère davantage de motifs de `match`, les tuples, les méthodes avec receveur mutable et les blocs `defer` hors boucle. Les nettoyages enregistrés s’exécutent en ordre inverse à la sortie de la fonction. Les services Unix nécessaires à Casket couvrent notamment les processus, signaux et opérations sur fichiers.
 

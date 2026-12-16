@@ -77,6 +77,7 @@ struct P {
     calls: Vec<(String, usize)>,
     prefixes: BTreeSet<String>,
     enums: BTreeSet<String>,
+    variants: HashMap<String, BTreeSet<String>>,
     payloads: BTreeSet<String>,
     imports: BTreeSet<String>,
     service_owners: HashMap<String, String>,
@@ -338,6 +339,14 @@ impl P {
         self.root(k, v);
         self.emit(&format!("store i64 {v}, ptr %slot_{k}"))
     }
+    fn branch_result(&mut self, slot: &str, fact: Option<Value>) -> String {
+        let v = self.load(slot);
+        if let Some(t) = fact {
+            self.types.insert(v.clone(), t.label());
+            self.frame.branches.insert(v.clone(), t);
+        }
+        v
+    }
     fn load(&mut self, k: &str) -> String {
         let slot = self.frame.names.get(k).map_or(k, String::as_str);
         let v = self.val(&format!("load i64, ptr %slot_{slot}"));
@@ -467,7 +476,23 @@ impl P {
         if self.records.contains_key(&ty) || self.enums.contains(&ty) {
             self.check_failure(&ty)?;
         }
+        let start = self.i;
         let mut e = self.expr(0)?;
+        if let Some(scalar) = self.scalar(start) {
+            let inferred = match &scalar {
+                Value::Integer(..) => self
+                    .frame
+                    .contract
+                    .fails
+                    .iter()
+                    .find(|ty| {
+                        Scalar::parse(ty).is_some_and(|t| t.check(Some(scalar.clone())).is_ok())
+                    })
+                    .cloned(),
+                _ => None,
+            };
+            self.check_failure(&inferred.unwrap_or_else(|| scalar.label()))?;
+        }
         if let Some(Value::Record(name)) = self.types.get(&e).and_then(|ty| self.known_type(ty)) {
             self.check_failure(&name)?;
             let tag = self.lit(&name);
@@ -534,7 +559,12 @@ impl P {
     }
     /// Precedence climbing with explicit control flow for lazy operators.
     fn value_block(&mut self) -> R<String> {
-        self.scoped(Self::value_body)
+        self.frame.block_value = None;
+        let v = self.scoped(Self::value_body)?;
+        if self.frame.last_exit {
+            self.frame.block_value = None;
+        }
+        Ok(v)
     }
     fn value_body(&mut self) -> R<String> {
         self.need("{")?;
@@ -598,10 +628,10 @@ impl P {
             }
             let start = self.i;
             let v = self.expr(0)?;
-            self.frame.block_value = self.fact(start, &v);
             if (self.eat(";") || self.t[self.i].1 > self.t[self.i - 1].1) && self.at(0) != "}" {
                 continue;
             }
+            self.frame.block_value = self.fact(start, &v);
             self.need("}")?;
             return Ok(v);
         }
@@ -772,6 +802,9 @@ impl P {
                 .is_some_and(|(tag, _)| self.enums.contains(tag))
                 && self.at(0) != "(" =>
             {
+                if let Some((owner, variant)) = z.rsplit_once('.') {
+                    self.check_variant(owner, variant)?;
+                }
                 let tag = self.lit(&z);
                 if self.payloads.contains(&z) && self.eat("{") {
                     let o = self.rt("obj", &[]);
@@ -1105,7 +1138,6 @@ impl P {
                 let end = self.id();
                 self.branch(&c, &y, &n);
                 self.label(&y);
-                self.frame.block_value = None;
                 let v = self.value_block()?;
                 let yes = self.frame.block_value.take();
                 self.save(&end, &v);
@@ -1114,37 +1146,29 @@ impl P {
                 let then_moves = std::mem::replace(&mut self.frame.moved, before);
                 self.end_scope(mark);
                 self.need("else")?;
-                let v = if self.at(0) == "if" {
-                    self.expr(0)?
+                let (v, no) = if self.at(0) == "if" {
+                    let start = self.i;
+                    let v = self.expr(0)?;
+                    let fact = self.fact(start, &v);
+                    (v, fact)
                 } else {
-                    self.value_block()?
+                    let v = self.value_block()?;
+                    (v, self.frame.block_value.take())
                 };
-                let no = self.frame.block_value.take();
-                if let (Some(a), Some(b)) = (&yes, &no) {
-                    if !matches!(a, Value::Integer(_)) {
-                        a.check(Some(b.clone()))?;
-                    } else if !matches!(b, Value::Integer(_)) {
-                        b.check(Some(a.clone()))?;
-                    }
-                    self.types.insert(
-                        end.clone(),
-                        if matches!(a, Value::Integer(_)) {
-                            b.label()
-                        } else {
-                            a.label()
-                        },
-                    );
-                }
+                let result = Value::join(yes, no)?;
                 self.save(&end, &v);
                 self.jump(&end);
                 self.join_moves(then_moves);
                 self.label(&end);
-                self.load(&end)
+                self.branch_result(&end, result)
             }
             "match" => {
                 let v = self.expr(0)?;
                 self.need("{")?;
                 let end = self.id();
+                let mut result = None;
+                let before = self.frame.moved.clone();
+                let mut merged = Vec::new();
                 while !self.eat("}") {
                     let mark = self.mark();
                     let c = self.arm(&v)?;
@@ -1154,28 +1178,24 @@ impl P {
                     self.branch(&c, &y, &n);
                     self.label(&y);
                     let e = if self.at(0) == "{" {
-                        self.value_block()?
-                    } else if matches!(self.at(0), "break" | "continue") {
-                        self.stmt(false)?;
-                        "0".into()
-                    } else if self.eat("return") {
-                        let v = if matches!(self.at(0), "," | "}") {
-                            "0".into()
-                        } else {
-                            self.expr(0)?
-                        };
-                        self.ret(&v);
-                        "0".into()
-                    } else if self.eat("fail") {
-                        self.fail_expr()?;
+                        let e = self.value_block()?;
+                        result = Value::join(result, self.frame.block_value.take())?;
+                        e
+                    } else if matches!(self.at(0), "break" | "continue" | "return" | "fail") {
+                        self.scoped(|p| p.stmt(false))?;
                         "0".into()
                     } else {
-                        self.expr(0)?
+                        let start = self.i;
+                        let e = self.expr(0)?;
+                        result = Value::join(result, self.fact(start, &e))?;
+                        e
                     };
                     self.save(&end, &e);
                     self.jump(&end);
                     self.label(&n);
                     self.end_scope(mark);
+                    merged.append(&mut self.frame.moved);
+                    self.frame.moved = before.clone();
                     self.eat(",");
                 }
                 let message = self.lit(&format!(
@@ -1186,7 +1206,9 @@ impl P {
                 self.rt("fatal", &[&message]);
                 self.emit("unreachable");
                 self.label(&end);
-                self.load(&end)
+                self.frame.moved.clear();
+                self.join_moves(merged);
+                self.branch_result(&end, result)
             }
             _ if z.starts_with('"') => self.quote(&z)?,
             _ if z.starts_with('\'') => {
@@ -1206,7 +1228,7 @@ impl P {
             _ if z.as_bytes()[0].is_ascii_digit() => {
                 let (n, kind) = semantics::integer(&z)?;
                 if let Some(ty) = kind {
-                    ty.check(Some(Value::Integer(if negated {
+                    ty.check(Some(Value::literal(if negated {
                         -(n as i128)
                     } else {
                         n as i128
@@ -2276,6 +2298,16 @@ impl P {
             }
         }
     }
+    fn check_variant(&self, owner: &str, variant: &str) -> R<()> {
+        if self
+            .variants
+            .get(owner)
+            .is_some_and(|tags| !tags.is_empty() && !tags.contains(variant))
+        {
+            return Err(format!("unknown variant {owner}.{variant}"));
+        }
+        Ok(())
+    }
     fn enum_prefix(&self) -> Option<(String, usize)> {
         let mut tag = self.at(0).to_owned();
         let mut off = 1;
@@ -2349,6 +2381,7 @@ impl P {
         if let Some((tag, off)) = self.enum_prefix() {
             self.i += off + 1;
             let id = self.take()?;
+            self.check_variant(&tag, &id)?;
             let actual = self.rt("variant", &[v]);
             let expected = if matches!(tag.as_str(), "std.sys.Exit" | "std.Result") {
                 self.lit(&id)
@@ -2463,8 +2496,17 @@ impl P {
         }
         let tail = tail && self.at(0) == "}";
         self.i = start;
+        let expected = lhs
+            .as_ref()
+            .and_then(|k| self.types.get(k))
+            .and_then(|t| self.known_type(t));
+        let mut joined = None;
         if let Some(k) = &lhs {
             let v = self.value_block()?;
+            joined = self.frame.block_value.take();
+            if let Some(t) = &expected {
+                t.check(joined.clone())?;
+            }
             self.save(k, &v);
         } else {
             self.block(tail)?
@@ -2483,7 +2525,7 @@ impl P {
             return Ok(());
         }
         self.need("{")?;
-
+        let mut handled = HashMap::new();
         while !self.eat("}") {
             let mark = self.mark();
             let variant = self.enum_prefix();
@@ -2497,11 +2539,19 @@ impl P {
             }
             if typ == "_" || typ.starts_with(|c: char| c.is_ascii_lowercase()) {
                 pending.clear();
+            } else if let Some((owner, _)) = &variant {
+                self.check_variant(owner, &typ)?;
+                let tags = handled.entry(owner.clone()).or_insert_with(BTreeSet::new);
+                tags.insert(typ.clone());
+                if self
+                    .variants
+                    .get(owner)
+                    .is_none_or(|all| all.is_subset(tags))
+                {
+                    pending.retain(|e| !self.same_error(e, owner));
+                }
             } else {
-                let owner = variant
-                    .as_ref()
-                    .map_or(pattern.as_str(), |(name, _)| name.as_str());
-                pending.retain(|e| !self.same_error(e, owner));
+                pending.retain(|e| !self.same_error(e, &pattern));
             }
             if typ.starts_with(|c: char| c.is_ascii_lowercase()) {
                 self.bind_local(&typ);
@@ -2564,19 +2614,25 @@ impl P {
             let mut result = None;
             if self.at(0) == "{" && lhs.is_some() {
                 result = Some(self.value_block()?);
+                joined = Value::join(joined, self.frame.block_value.take())?;
             } else if self.at(0) == "{" {
                 self.block(tail)?
             } else if lhs.is_some()
                 && !matches!(self.at(0), "fail" | "return" | "continue" | "break")
             {
-                result = Some(self.expr(0)?);
+                let start = self.i;
+                let arm = self.expr(0)?;
+                joined = Value::join(joined, self.fact(start, &arm))?;
+                result = Some(arm);
             } else if !matches!(
                 self.at(0),
                 "if" | "fail" | "return" | "continue" | "break" | "let"
             ) && self.at(1) != "="
             {
+                let start = self.i;
                 let v = self.expr(0)?;
                 if tail {
+                    self.expect_type(start, &v, self.frame.result.as_ref())?;
                     self.ret(&v)
                 }
             } else {
@@ -2589,6 +2645,14 @@ impl P {
             self.jump(&end);
             self.label(&next);
             self.eat(",");
+        }
+        if let (Some(k), Some(t)) = (lhs, joined) {
+            if let Some(ty) = expected {
+                ty.check(Some(t))?;
+                self.types.insert(k, ty.label());
+            } else {
+                self.types.insert(k, t.label());
+            }
         }
         for error in pending {
             self.check_failure(&error)?;
@@ -2835,7 +2899,9 @@ impl P {
                             "return" | "fail" | "break" | "continue" | "assert"
                         )
                     {
+                        let start = self.i;
                         let v = self.expr(0)?;
+                        self.expect_type(start, &v, self.frame.result.as_ref())?;
                         self.ret(&v)
                     } else {
                         self.stmt(false)?
@@ -3067,11 +3133,7 @@ impl P {
                 let inferred = declared
                     .clone()
                     .or_else(|| self.fact(start, &v).map(|t| t.label()));
-                let origin = if self.t[start].0 != "move" && !self.is_copy(&v) {
-                    self.borrowed_place(&v)
-                } else {
-                    None
-                };
+                let origin = self.alias_origin(start, &v);
                 self.declare(&k, inferred);
                 if let Some(origin) = origin {
                     self.frame
@@ -3104,7 +3166,7 @@ impl P {
                     .as_ref(),
             )?;
             if op == "=" {
-                self.reinitialize(&v);
+                self.reinitialize(&v, self.alias_origin(rhs_start, &rhs));
             }
             let val = if op == "=" {
                 rhs
