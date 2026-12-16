@@ -170,12 +170,11 @@ impl Graph {
         }
     }
     pub fn resolve(root: &Path, chosen: &str) -> R<Self> {
-        let root = if root.is_file() {
-            root.parent().unwrap_or(Path::new("."))
-        } else {
-            root
-        };
-        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        // A bare "package.blood" has an empty parent until made absolute.
+        let mut root = root.canonicalize().map_err(|e| e.to_string())?;
+        if root.is_file() {
+            root.pop();
+        }
         let mut graph = Self::default();
         let workspace = root
             .ancestors()

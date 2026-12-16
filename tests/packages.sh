@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-tool=./target/release/bloodc
+tool="$PWD/target/release/bloodc"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/app" "$root/libs/math/src" "$root/libs/unrelated" "$root/shared"
@@ -17,6 +17,7 @@ echo 'fn broken() { "never closed' >"$root/libs/math/invalid.blood"
 "$tool" "$root" --package app
 ./target/program
 "$tool" "$root/app/package.blood" --check
+(cd "$root/app" && "$tool" package.blood --check)
 reject(){
     if "$tool" "$root" --package app --check >"$root/log" 2>&1; then echo "unexpected success for $1";exit 1;fi
     grep -F "$1" "$root/log"
