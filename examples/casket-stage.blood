@@ -1,4 +1,4 @@
-fn main() -> u8 {
+fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, casket.CopySys, std.mem.Arena } fails { casket.Problem, std.sys.IoError, std.json.Bad, std.Malformed } {
     let file = std.sys.Env.arg(0) ?? ""
     let base = std.sys.Env.arg(1) ?? ""
     if file == "" || !base.starts_with("/") {

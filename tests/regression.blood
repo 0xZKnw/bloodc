@@ -88,6 +88,7 @@ fn test_patterns() -> u8 {
 }
 
 pub fn main() -> u8 {
+    assert check_places() == 0
     assert test_patterns() == 0
     let negative: i32 = -1i32
     assert (negative | 0i32).to_f64() == -1.0
@@ -170,3 +171,29 @@ fn shadow(mut outer:u8) {
 
 fn attributes(n:u8) -> u8 { n + 1 }
 fn execute_plan(n:u8) -> u8 { n * 2 }
+
+struct Two { a: u8, b: u8 }
+struct PtrTable { items: [u64; 2] }
+fn swap(mut a:u8,mut b:u8) { let t=a a=b b=t }
+fn consume(move s:str) -> str { s }
+fn check_places() -> u8 {
+    let v=Two { a:1, b:2 }
+    swap(mut v.a,mut v.b)
+    assert v.a==2 && v.b==1
+    let xs: Vec<u8> = [2,3]
+    swap(mut xs[0],mut xs[1])
+    assert xs[0]==3 && xs[1]==2
+    let table=PtrTable { items:[0;2] }
+    table.items[1]=65537u64
+    assert table.items[1]==65537
+    let outer:u32=41u32
+    let maybe:Option<bool> = .Some(true)
+    let yes=if maybe is .Some(outer) {outer} else {false}
+    assert yes
+    assert outer==41u32
+    let s="before"
+    let first=consume(move s)
+    s="after"
+    assert first=="before" && s=="after"
+    0u8
+}

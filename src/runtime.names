@@ -12,7 +12,7 @@ assign
 at
 atan
 atan2
-attributes
+as_ptr
 bitmask
 borrow
 bounds
@@ -39,7 +39,6 @@ ensure_str
 eq
 eq_ignore_ascii_case
 error
-execute_plan
 exp
 fail
 fatal
@@ -84,6 +83,7 @@ list
 ln
 log10
 log2
+json_lookup
 lookup
 lower
 max
@@ -433,6 +433,7 @@ tar_next
 tar_offset
 tar_push
 tar_skip_data
+tls.TrustStore.from_pem
 tls.TrustStore.new
 tls.TrustStore.system
 tls.chacha20_block

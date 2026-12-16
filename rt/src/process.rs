@@ -39,8 +39,12 @@ struct Strings {
 }
 impl Strings {
     fn new(id: V) -> io::Result<Self> {
-        let owned = array(id)?
-            .into_iter()
+        Self::from_values(&array(id)?)
+    }
+    fn from_values(values: &[V]) -> io::Result<Self> {
+        let owned = values
+            .iter()
+            .copied()
             .map(cstr)
             .collect::<io::Result<Vec<_>>>()?;
         let mut ptrs = owned.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
@@ -227,6 +231,21 @@ pub fn invoke(op: &str, packed: V) -> io::Result<V> {
         return spawn(name, &args);
     }
     let name = op.strip_prefix("unix.").ok_or_else(invalid)?;
+    let checked = name.starts_with("checked.");
+    let name = name.strip_prefix("checked.").unwrap_or(name);
+    if matches!(
+        name,
+        "arc4random"
+            | "utimensat"
+            | "symlink"
+            | "chmod"
+            | "lchown"
+            | "link"
+            | "llistxattr"
+            | "lgetxattr"
+    ) {
+        return unix::invoke(name, &args);
+    }
     if name.starts_with("posix_spawn_") {
         return spawn(name, &args);
     }
@@ -251,6 +270,8 @@ pub fn invoke(op: &str, packed: V) -> io::Result<V> {
                 let rc =
                     libc::socketpair(arg(*domain)?, arg(*kind)?, arg(*proto)?, fds.as_mut_ptr());
                 if rc == 0 {
+                    set(*dst, "read", fds[0] as V);
+                    set(*dst, "write", fds[1] as V);
                     pair(*dst, fds);
                 }
                 rc
@@ -281,6 +302,51 @@ pub fn invoke(op: &str, packed: V) -> io::Result<V> {
                 let rc = libc::poll(&mut fd, 1, arg(*ms)?);
                 if rc >= 0 {
                     set(*event, "ready", int(fd.revents as i128));
+                }
+                rc
+            }
+            ("read", [fd, buf]) => return posix::invoke("std.os.Libc.read", *fd, *buf, NONE),
+            ("dup2", [fd, to]) => libc::dup2(arg(*fd)?, arg(*to)?),
+            ("socket", [domain, kind, proto]) => {
+                libc::socket(arg(*domain)?, arg(*kind)?, arg(*proto)?)
+            }
+            ("execvp", [file, argv]) => {
+                let file = cstr(*file)?;
+                let handles = array(get(*argv, "ptrs"))?;
+                let count = handles.iter().position(|v| *v == 0).ok_or_else(invalid)?;
+                if count == 0 || count >= 1024 {
+                    return Err(invalid());
+                }
+                let args = Strings::from_values(&handles[..count])?;
+                libc::execvp(file.as_ptr(), args.ptrs.as_ptr())
+            }
+            #[cfg(target_os = "linux")]
+            ("clearenv", []) => libc::clearenv(),
+            ("setenv", [key, val, replace]) => {
+                libc::setenv(cstr(*key)?.as_ptr(), cstr(*val)?.as_ptr(), arg(*replace)?)
+            }
+            #[cfg(target_os = "linux")]
+            ("umount2", [dir, flags]) => libc::umount2(cstr(*dir)?.as_ptr(), arg(*flags)?),
+            #[cfg(target_os = "linux")]
+            ("syscall", [155, root, old]) => libc::syscall(
+                libc::SYS_pivot_root,
+                cstr(*root)?.as_ptr(),
+                cstr(*old)?.as_ptr(),
+            ) as i32,
+            #[cfg(target_os = "linux")]
+            ("ioctl", [fd, op @ (0x8913 | 0x8914), req]) => {
+                let mut native: libc::ifreq = std::mem::zeroed();
+                let name = bytes(get(*req, "name"));
+                if name.len() != native.ifr_name.len() || !name.contains(&0) {
+                    return Err(invalid());
+                }
+                for (x, y) in native.ifr_name.iter_mut().zip(name) {
+                    *x = y as _;
+                }
+                native.ifr_ifru.ifru_flags = get(*req, "flags") as _;
+                let rc = libc::ioctl(arg(*fd)?, *op as _, &mut native);
+                if rc == 0 {
+                    set(*req, "flags", native.ifr_ifru.ifru_flags as u16 as V);
                 }
                 rc
             }
@@ -374,6 +440,9 @@ pub fn invoke(op: &str, packed: V) -> io::Result<V> {
             _ => return Err(io::ErrorKind::Unsupported.into()),
         }
     };
+    if rc < 0 && checked {
+        return Err(io::Error::last_os_error());
+    }
     if rc < 0 && matches!(name, "read" | "poll" | "waitpid" | "waitid" | "execve") {
         return Ok(errno());
     }
@@ -647,4 +716,29 @@ fn spawn_resolves_bare_names_and_preserves_explicit_paths() {
     }
     assert_eq!(spawn("attrs_destroy", &[attrs]).unwrap(), 0);
     assert_eq!(spawn("actions_destroy", &[actions]).unwrap(), 0);
+}
+
+#[test]
+fn checked_unix_io_preserves_buffer_length_and_errno() {
+    let dst = obj();
+    let pair_args = list(vec![libc::AF_UNIX as V, libc::SOCK_STREAM as V, 0, dst]);
+    call("unix.checked.socketpair", pair_args, NONE, NONE).unwrap();
+    let rx = get(dst, "read");
+    let tx = get(dst, "write");
+    assert_ne!(rx, tx);
+    let send = list(vec![tx, new(Obj::B(vec![42]))]);
+    assert_eq!(invoke("unix.checked.write", send).unwrap(), 1);
+    let buffer = list(vec![0, 98]);
+    assert_eq!(
+        invoke("unix.checked.read", list(vec![rx, buffer])).unwrap(),
+        1
+    );
+    assert_eq!(bytes(buffer), [42, 98]);
+    for fd in [rx, tx] {
+        invoke("unix.close", list(vec![fd])).unwrap();
+    }
+    let bad = invoke("unix.checked.read", list(vec![int(-1), buffer])).unwrap_err();
+    assert_eq!(bad.raw_os_error(), Some(libc::EBADF));
+    let invalid_args = set(obj(), "ptrs", list(vec![string("missing terminator")]));
+    assert!(invoke("unix.checked.execvp", list(vec![string(""), invalid_args])).is_err());
 }

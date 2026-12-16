@@ -1,4 +1,4 @@
-fn main() -> u8 {
+fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { casket.Problem, std.sys.IoError, std.json.Bad } {
     let file = std.sys.Env.arg(0) ?? ""
     if file == "" { std.sys.Stdio.eprintln("usage: casket-plan ACTION.json [BASE]"); return 2 }
     let action = std.json.decode<casket.Action>(std.sys.Fs.read_text(file)?)?

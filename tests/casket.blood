@@ -1,4 +1,4 @@
-fn main() -> u8 {
+fn main() -> u8 needs { std.sys.Fs } fails { casket.Problem, std.sys.IoError } {
  if path("src","bin","-I").suffix != "bin" {return 1}
  if read("input","/a").kind != "read" || output("out").kind != "output" {return 2}
  if !absolute("/out/a") || absolute("/out/../x") {return 3}

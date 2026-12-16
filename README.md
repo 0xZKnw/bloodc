@@ -12,7 +12,7 @@ Rust stable avec Cargo, make et cc. Pour Linux x86-64 installer LLVM 19 partagé
     ./target/release/bloodc assembly
     ./target/bpack --help
 
-Le binaire bpack compilé ici est limité au mode local. L’aide amont mentionne des fonctions indisponibles. Exemple de construction locale depuis un petit contexte de confiance
+Le binaire bpack utilise le moteur Blood pour les constructions en plusieurs étapes, les bases locales et les téléchargements HTTPS. L’option `--native` sélectionne le chemin restreint pour les constructions locales simples. Exemple avec un contexte de confiance
 
     mkdir -p demo
     printf 'FROM scratch\nCOPY hello /hello\n' >demo/Dockerfile
@@ -20,9 +20,21 @@ Le binaire bpack compilé ici est limité au mode local. L’aide amont mentionn
     ./target/bpack build --native -t demo:ci -o type=oci,dest=- demo >image.tar
     tar tf image.tar
 
+Pour exercer le moteur avancé hors ligne
+
+    printf 'ARG BASE=scratch\nFROM ${BASE} AS src\nCOPY hello /hello\nFROM scratch\nCOPY --from=src /hello /message\n' >demo/Dockerfile
+    BPACK_STORE="$PWD/images" ./target/bpack build --build-arg BASE=scratch -o type=oci,dest=image.tar demo
+    python3 tests/bpack.py target/bpack
+
+Le stockage et les archives doivent rester hors du contexte. La copie locale de bpack utilise aussi le fichier de certificats de macOS et télécharge les couches en série sur cette plateforme. Les instructions `RUN` nécessitent Linux amd64 et des espaces de noms utilisateur et de montage autorisés. Le test hors ligne vérifie le cache et le statut de sortie de `RUN` sur les hôtes Linux compatibles. Pour le parcours complet avec une base Alpine épinglée et accès au registre, lancer `python3 assembly/verify_run.py target/bpack` sur un tel hôte. Utiliser uniquement des entrées de confiance.
+
 ## État de la branche de développement
 
-Les déclarations locales simples ont une portée de bloc. Il exige des conditions booléennes pour les expressions scalaires simples et rejette les champs inconnus ou en double dans les constructions de structures. Le compilateur vérifie les bornes des littéraux entiers, les types scalaires connus des affectations, des retours et des arguments simples. Il signale les paramètres en double, deux arguments mutables qui désignent directement la même variable et les instructions `fail` non interceptées dans une fonction sans clause `fails`. Ces vérifications restent partielles pour les expressions composées, les génériques, les alias, les motifs et les effets transitifs.
+Le compilateur vérifie les bornes des littéraux entiers, les types scalaires et les structures connues dans les arguments, les initialisations et les retours. Il contrôle aussi les opérateurs arithmétiques et logiques et les conditions dont le type est connu.
+
+Les appels directs sont vérifiés par rapport aux clauses `needs` et `fails`. Les couches de `provide` ont une portée locale. Le compilateur vérifie les erreurs déclarées propagées avec `?` et distingue les traitements locaux par `try` et `??`.
+
+Les emprunts d’un même appel sont comparés par variable, champ et indice. Deux indices dynamiques peuvent désigner le même élément. Une lecture après un `move` explicite d’une valeur non copiable est rejetée dans les chemins suivis. La vérification reste partielle pour les génériques, les alias indirects, les fermetures, les boucles et les appels dynamiques.
 
 Le compilateur gère davantage de motifs de `match`, les tuples, les méthodes avec receveur mutable et les blocs `defer` hors boucle. Les nettoyages enregistrés s’exécutent en ordre inverse à la sortie de la fonction. Les services Unix nécessaires à Casket couvrent notamment les processus, signaux et opérations sur fichiers.
 
@@ -118,7 +130,7 @@ Les tests du corpus sont ciblés. Le nombre de fichiers est un inventaire et ne 
 
 | Projet | Fichiers | Vérifié | Limite constatée |
 | --- | ---: | --- | --- |
-| bpack | 23 | Point d’entrée original, suite assembly/verify.py adaptée aux attributs étendus macOS, export OCI et Docker, liens et permissions | execute_plan renvoie une erreur, registres, RUN et multistage indisponibles |
+| bpack | 23 | Moteur Blood, export OCI et Docker, attributs étendus, étapes multiples, bases locales, registre HTTPS | RUN limité à Linux amd64 avec espaces de noms, push vers un registre indisponible |
 | Casket | 13 | CLI original, validation, isolation, annulation, nettoyage et concurrence | Exécution Linux à vérifier |
 | Thorn | 35 | CLI, démonstration et consommateur embarqué, recherche, versions et actions | Intégration native vérifiée sur Apple Silicon avec regex public |
 | Thermite | 199 | CLI et cycle local, deux benchmarks, CLI PsychoScript et 41 exports | Interopérabilité avec le CLI Rust historique à vérifier |

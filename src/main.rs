@@ -79,12 +79,15 @@ struct P {
     enums: BTreeSet<String>,
     payloads: BTreeSet<String>,
     imports: BTreeSet<String>,
+    service_owners: HashMap<String, String>,
     services: HashMap<String, (String, usize)>,
     exports: HashMap<String, String>,
     bridges: String,
     header: String,
     test_filter: Option<String>,
     matches: Vec<String>,
+    contracts: HashMap<String, effects::Contract>,
+    copy_types: BTreeSet<String>,
     records: HashMap<String, Vec<(String, usize)>>,
     layers: HashMap<String, layer::Layer>,
     env_layers: Vec<String>,
@@ -104,9 +107,9 @@ struct P {
     mut_signatures: HashMap<String, Vec<bool>>,
     mut_calls: Vec<(String, Vec<bool>, usize)>,
     frame: semantics::Frame,
-    record_defs: HashMap<String, HashMap<String, Option<Scalar>>>,
+    record_defs: HashMap<String, HashMap<String, Option<Value>>>,
     initializers: Vec<semantics::Initializer>,
-    param_types: HashMap<String, Vec<Option<Scalar>>>,
+    param_types: HashMap<String, Vec<Option<Value>>>,
     typed_calls: Vec<(String, Vec<Option<Value>>, usize)>,
     u32s: BTreeSet<String>,
     aliases: HashMap<String, String>,
@@ -393,7 +396,11 @@ impl P {
     fn field(&mut self, x: &str, k: &str) -> String {
         // Field names are compiler-generated identifiers, unlike arbitrary map keys.
         let v = self.rt(&format!("get.{k}"), &[x]);
-        if let Some(fields) = self.types.get(x).and_then(|ty| self.records.get(ty)) {
+        if let Some(fields) = self.types.get(x).and_then(|ty| {
+            self.records
+                .get(ty)
+                .or_else(|| self.records.get(&format!("{}.{ty}", self.scope)))
+        }) {
             if let Some(i) = fields.windows(2).position(|w| w[0].0 == k && w[1].0 == ":") {
                 let mut end = i + 3;
                 if fields.get(end).is_some_and(|t| t.0 == "<") {
@@ -573,7 +580,7 @@ impl P {
         let mut resets = vec![];
         let mut modes = vec![];
         let mut actuals = vec![];
-        let mut borrowed = BTreeSet::new();
+        let mut borrowed = Vec::new();
         let call_line = self.t[self.i - 1].1;
         while receiver.is_some() || !self.eat(")") {
             let implicit = receiver.is_some();
@@ -584,17 +591,25 @@ impl P {
                 let m = self.eat("mut");
                 let start = self.i;
                 let v = self.expr(0)?;
-                actual = self.scalar(start);
+                actual = self.fact(start, &v);
                 (v, m)
             };
-            actuals.push(actual);
+            actuals.push(actual.clone());
             modes.push(mutable);
+            let copied = matches!(
+                actual,
+                Some(Value::Typed(
+                    Scalar::Bool | Scalar::Number | Scalar::Int(..) | Scalar::Float
+                ))
+            );
+            if mutable || !(copied || self.is_copy(&v)) {
+                if let Some(place) = self.place(&v) {
+                    place.borrow(mutable, &mut borrowed)?;
+                }
+            }
             if mutable {
                 let cell = self.rt("ref", &[&v]);
                 if let Some(loc) = self.store.get(&v).cloned() {
-                    if loc.0 == "var" && !borrowed.insert(loc.1.clone()) {
-                        return Err(format!("multiple mutable arguments refer to {}", loc.1));
-                    }
                     resets.push((cell.clone(), loc));
                 } else if !self.types.contains_key(&v) {
                     return Err("mutable location".into());
@@ -608,6 +623,7 @@ impl P {
                 break;
             }
         }
+        self.check_call(&z)?;
         let callee = if let Some(routes) = self.routes.get(&z) {
             for target in routes {
                 self.calls.push((target.clone(), a.len()));
@@ -658,11 +674,16 @@ impl P {
         self.expression(min, false)
     }
     fn expression(&mut self, min: u8, negated: bool) -> R<String> {
+        let begin = self.i;
         let mut z = self.take()?;
         if z.as_bytes()[0].is_ascii_digit() {
             z = z.replace('_', "")
         }
-        while !self.vars.contains(&z) && self.prefixes.contains(&z) && self.eat(".") {
+        while !self.vars.contains(&z)
+            && self.prefixes.contains(&z)
+            && !(z == "http" && self.at(1) != "HostLookup")
+            && self.eat(".")
+        {
             z += ".";
             z += &self.take()?;
         }
@@ -817,9 +838,16 @@ impl P {
                 self.restore_env(saved);
                 result
             }
-            "move" | "mut" => self.expr(10)?,
-            "try" => {
+            "move" => {
                 let v = self.expr(10)?;
+                self.use_place(&v, true)?;
+                v
+            }
+            "mut" => self.expr(10)?,
+            "try" => {
+                self.frame.try_depth += 1;
+                let v = self.expr(10)?;
+                self.frame.try_depth -= 1;
                 let e = self.rt("catch", &[]);
                 let cond = self.val(&format!("icmp eq i64 {e}, 0"));
                 let value = self.val(&format!("select i1 {cond}, i64 {v}, i64 {e}"));
@@ -853,8 +881,12 @@ impl P {
                 result
             }
             "!" => {
+                let start = self.i;
                 let v = self.expr(10)?;
-                self.cmp("eq", &v, "0")
+                self.expect_scalar(start, &v, Some(Scalar::Bool))?;
+                let result = self.cmp("eq", &v, "0");
+                self.types.insert(result.clone(), "bool".into());
+                result
             }
             "false" => "0".into(),
             "true" => "1".into(),
@@ -1023,7 +1055,9 @@ impl P {
                 a
             }
             "if" => {
+                let mark = self.mark();
                 let c = self.condition()?;
+                let before = self.frame.moved.clone();
                 let y = self.id();
                 let n = self.id();
                 let end = self.id();
@@ -1033,6 +1067,8 @@ impl P {
                 self.save(&end, &v);
                 self.jump(&end);
                 self.label(&n);
+                let then_moves = std::mem::replace(&mut self.frame.moved, before);
+                self.end_scope(mark);
                 self.need("else")?;
                 let v = if self.at(0) == "if" {
                     self.expr(0)?
@@ -1041,6 +1077,7 @@ impl P {
                 };
                 self.save(&end, &v);
                 self.jump(&end);
+                self.join_moves(then_moves);
                 self.label(&end);
                 self.load(&end)
             }
@@ -1049,6 +1086,7 @@ impl P {
                 self.need("{")?;
                 let end = self.id();
                 while !self.eat("}") {
+                    let mark = self.mark();
                     let c = self.arm(&v)?;
                     self.need("=>")?;
                     let y = self.id();
@@ -1078,6 +1116,7 @@ impl P {
                     self.save(&end, &e);
                     self.jump(&end);
                     self.label(&n);
+                    self.end_scope(mark);
                     self.eat(",");
                 }
                 let message = self.lit(&format!(
@@ -1142,6 +1181,23 @@ impl P {
                     k += &self.take()?
                 }
 
+                if let Some((service, _)) = k.rsplit_once('.') {
+                    if matches!(
+                        service,
+                        "std.sys.Fs"
+                            | "std.sys.Env"
+                            | "std.sys.Stdio"
+                            | "std.sys.Poll"
+                            | "std.sys.Random"
+                            | "std.sys.Net"
+                            | "std.sys.Clock"
+                            | "std.sys.Time"
+                            | "std.sys.Process"
+                            | "std.sys.ProcSys"
+                    ) {
+                        self.require_service(service)?;
+                    }
+                }
                 if k == "Vec.filled" && self.at(0) == "(" {
                     k = "filled".into();
                 }
@@ -1238,7 +1294,8 @@ impl P {
                 }
                 if matches!(
                     k.as_str(),
-                    "std.os.Timespec"
+                    "std.text.Pair"
+                        | "std.os.Timespec"
                         | "std.sync.ChannelClosed"
                         | "std.sys.Stream.File"
                         | "std.sys.Token"
@@ -1340,7 +1397,9 @@ impl P {
                     self.lit(&k)
                 } else if matches!(
                     k.as_str(),
-                    "std.os.EAGAIN"
+                    "std.os.ENOTSUP"
+                        | "std.os.EINVAL"
+                        | "std.os.EAGAIN"
                         | "std.os.EIO"
                         | "std.os.EINTR"
                         | "std.os.O_RDONLY"
@@ -1539,20 +1598,7 @@ impl P {
             _ if (!self.vars.contains(&z) || self.t[self.i - 1].1 == self.t[self.i].1)
                 && self.eat("(") =>
             {
-                // These adapters belong to the Linux assembly workspace alone.
-                if self.scope == "assembly"
-                    && self.records.contains_key("Build")
-                    && self.services.contains_key("LinuxBuild.uid")
-                    && matches!(z.as_str(), "attributes" | "execute_plan")
-                {
-                    let a = self.args()?;
-                    if a.len() > 3 {
-                        return Err("runtime arguments".into());
-                    }
-                    self.rt(&z, &a.iter().map(String::as_str).collect::<Vec<_>>())
-                } else {
-                    self.user_call(z, None)?
-                }
+                self.user_call(z, None)?
             }
             _ if z
                 .rsplit('.')
@@ -1583,7 +1629,21 @@ impl P {
                     }
                     let explicit = self.eat(":");
                     let start = if explicit { self.i } else { self.i - 1 };
-                    let v = if explicit {
+                    let wide = explicit
+                        && self.at(0) == "["
+                        && self.at(1) == "0"
+                        && self.at(2) == ";"
+                        && self.records.get(&z).is_some_and(|fields| {
+                            fields.windows(4).any(|w| {
+                                w[0].0 == k && w[1].0 == ":" && w[2].0 == "[" && w[3].0 != "u8"
+                            })
+                        });
+                    let v = if wide {
+                        self.i += 3;
+                        let n = self.expr(0)?;
+                        self.need("]")?;
+                        self.rt("repeat", &["0", &n])
+                    } else if explicit {
                         self.expr(0)?
                     } else if self.vars.contains(&k) || self.constants.contains(&k) {
                         self.var(&k)
@@ -1594,7 +1654,7 @@ impl P {
                         record: z.clone(),
                         field: k.clone(),
                         line,
-                        actual: self.scalar(start),
+                        actual: self.fact(start, &v),
                     });
                     assigned.push((k, v));
                     if !self.eat(",") && self.t[self.i].1 == self.t[self.i - 1].1 {
@@ -1611,6 +1671,9 @@ impl P {
             _ => return Err(format!("unknown variable {z}")),
         };
         loop {
+            if self.t[begin].0 != "move" && !matches!(self.at(0), "." | "[") {
+                self.use_place(&x, false)?;
+            }
             if self.eat("?") {
                 self.check();
                 continue;
@@ -1642,6 +1705,9 @@ impl P {
                 break;
             }
             if self.eat(".") {
+                if self.at(1) == "(" {
+                    self.use_place(&x, false)?;
+                }
                 let mut m = self.take()?;
                 if self.t[self.i - 1].1 == self.t[self.i].1 && self.eat("(") {
                     if m == "get" && self.eat(")") {
@@ -1669,6 +1735,7 @@ impl P {
                                 | "keys_view"
                                 | "lookup_str"
                                 | "view_of"
+                                | "view_of_mut"
                                 | "view_at"
                                 | "view_range"
                                 | "push_str_range"
@@ -1712,6 +1779,9 @@ impl P {
                     }
                     match m.as_str() {
                         "slice_u8" => m = "slice".into(),
+                        "get" if self.types.get(&x).is_some_and(|ty| ty == "std.json.Value") => {
+                            m = "json_lookup".into()
+                        }
                         "get" | "lookup_str" => m = "lookup".into(),
                         "push_f64_shortest" => m = "std.text.push_f64_shortest".into(),
                         "values_view" | "values" if self.at(0) == ")" => m = "object_values".into(),
@@ -1757,7 +1827,7 @@ impl P {
                         x = self.rt("copy_within", &[&a[0], &a[1], &span]);
                         continue;
                     }
-                    if !matches!(m.as_str(), "view_of") {
+                    if !matches!(m.as_str(), "view_of" | "view_of_mut") {
                         if a.len() > 3 || !known(&m) {
                             return Err(format!("unsupported method {m}/{}", a.len()));
                         }
@@ -1777,6 +1847,7 @@ impl P {
                         item
                     } else if m == "len" {
                         let value = self.rt("length", &[&x]);
+
                         let field = self.lit("len");
                         self.store.insert(value.clone(), ("set".into(), x, field));
                         value
@@ -1818,6 +1889,7 @@ impl P {
             if prec < min {
                 break;
             }
+            let left = self.fact(begin, &x);
             let op = self.take()?;
             if op == "is" && self.at(0) == "." && self.at(1) == "Null" {
                 self.i += 2;
@@ -1911,6 +1983,16 @@ impl P {
                 self.i += 1;
             }
             if op == "is" && self.at(1) == "Some" {
+                if self.at(2) != "("
+                    && !(self.at(2) == "{"
+                        && (self.at(3) == ".."
+                            || matches!(self.at(4), ":" | ",")
+                            || self.at(4) == "}" && matches!(self.at(5), "{" | "&&" | "||" | ")")))
+                {
+                    self.i += 2;
+                    x = self.rt("is_some", &[&x]);
+                    continue;
+                }
                 if self.at(2) == "{" {
                     x = self.single_arm(&x)?;
                     continue;
@@ -1931,6 +2013,9 @@ impl P {
             if matches!(op.as_str(), "??" | "||" | "&&") {
                 let end = self.id();
                 let rhs = self.id();
+                if op != "??" {
+                    Scalar::Bool.check(left)?;
+                }
                 if op == "??" {
                     let inner = self.rt("option_inner", &[&x]);
                     self.save(&end, &inner);
@@ -1957,19 +2042,28 @@ impl P {
                 } else if matches!(self.at(0), "break" | "continue" | "return" | "fail") {
                     self.stmt(false)?;
                 } else {
+                    let start = self.i;
                     let v = self.expr(prec + 1)?;
+                    if op != "??" {
+                        self.expect_scalar(start, &v, Some(Scalar::Bool))?;
+                    }
                     self.save(&end, &v);
                 }
                 self.jump(&end);
                 self.label(&end);
                 x = self.load(&end);
+                if op != "??" {
+                    self.types.insert(x.clone(), "bool".into());
+                }
                 continue;
             }
+            let start = self.i;
             let y = self.expr(prec + 1)?;
             if self.types.get(&x).is_some_and(|ty| ty == "simd") {
                 x = self.rt(&format!("lane.{op}"), &[&x, &y]);
                 continue;
             }
+            let ty = semantics::binary(&op, left, self.fact(start, &y))?;
             x = match op.as_str() {
                 "==" | "is" => self.rt("eq", &[&x, &y]),
                 "!=" => {
@@ -1979,6 +2073,9 @@ impl P {
                 ".." => self.rt("range", &[&x, &y]),
                 _ => self.rt(&op, &[&x, &y]),
             };
+            if let Some(ty) = ty {
+                self.types.insert(x.clone(), ty.label());
+            }
         }
         Ok(x)
     }
@@ -2078,6 +2175,7 @@ impl P {
                     if let Some(ty) = self.types.get(v).cloned() {
                         self.types.insert(inner.clone(), ty);
                     }
+                    self.bind_local(name);
                     self.save(name, &inner);
                 }
                 self.cmp("ne", v, "-1")
@@ -2093,6 +2191,7 @@ impl P {
             }
             "_" => valid,
             _ => {
+                self.bind_local(key);
                 self.save(key, value);
                 valid
             }
@@ -2214,6 +2313,7 @@ impl P {
             && !self.constants.contains(self.at(0))
         {
             let key = self.take()?;
+            self.bind_local(&key);
             self.save(&key, v);
             return Ok("1".into());
         }
@@ -2305,6 +2405,7 @@ impl P {
         self.need("{")?;
 
         while !self.eat("}") {
+            let mark = self.mark();
             let variant = self.enum_prefix();
             let pattern = self.type_name(0);
             let gzip = self
@@ -2315,6 +2416,7 @@ impl P {
                 typ = self.take()?
             }
             if typ.starts_with(|c: char| c.is_ascii_lowercase()) {
+                self.bind_local(&typ);
                 self.save(&typ, &e);
             }
             let next = self.id();
@@ -2361,22 +2463,21 @@ impl P {
                     }
                     let v = self.field(&e, &k);
                     let binding = if self.eat(":") { self.take()? } else { k };
+                    self.bind_local(&binding);
                     self.save(&binding, &v);
                     self.eat(",");
                 }
             }
             self.need("=>")?;
-            if let ("{", Some(k)) = (self.at(0), lhs.as_ref()) {
-                let v = self.value_block()?;
-                self.save(k, &v);
+            let mut result = None;
+            if self.at(0) == "{" && lhs.is_some() {
+                result = Some(self.value_block()?);
             } else if self.at(0) == "{" {
                 self.block(tail)?
-            } else if let Some(k) = lhs
-                .as_ref()
-                .filter(|_| !matches!(self.at(0), "fail" | "return" | "continue" | "break"))
+            } else if lhs.is_some()
+                && !matches!(self.at(0), "fail" | "return" | "continue" | "break")
             {
-                let v = self.expr(0)?;
-                self.save(k, &v)
+                result = Some(self.expr(0)?);
             } else if !matches!(
                 self.at(0),
                 "if" | "fail" | "return" | "continue" | "break" | "let"
@@ -2388,6 +2489,10 @@ impl P {
                 }
             } else {
                 self.stmt(tail)?
+            }
+            self.end_scope(mark);
+            if let (Some(k), Some(v)) = (&lhs, result) {
+                self.save(k, &v);
             }
             self.jump(&end);
             self.label(&next);
@@ -2449,6 +2554,7 @@ impl P {
             }
             let start = self.i;
             let flag = self.id();
+            let before = self.frame.moved.clone();
             self.save(&flag, "1");
             let pos = self.body.len();
             let done = self.id();
@@ -2468,6 +2574,7 @@ impl P {
             self.label(&done);
             self.catch = old;
             let body = self.body.split_off(pos);
+            self.frame.moved = before;
             self.deferred.push((flag, body, on_error));
             return Ok(());
         }
@@ -2494,13 +2601,17 @@ impl P {
                 probe += 1;
             }
             let yields = tail && has_else && self.t.get(probe + 1).is_some_and(|t| t.0 == "}");
+            let mark = self.mark();
             let c = self.condition()?;
+            let before = self.frame.moved.clone();
             let y = self.id();
             let n = self.id();
             let end = self.id();
             self.branch(&c, &y, &n);
             self.label(&y);
             self.block(yields)?;
+            let then_moves = std::mem::replace(&mut self.frame.moved, before);
+            self.end_scope(mark);
             self.jump(&end);
             self.label(&n);
             if self.eat("else") {
@@ -2511,6 +2622,7 @@ impl P {
                 }
             }
             self.jump(&end);
+            self.join_moves(then_moves);
             self.label(&end);
             return Ok(());
         }
@@ -2568,12 +2680,16 @@ impl P {
             }
             self.need("in")?;
             let it = self.expr(0)?;
+            let mark = self.mark();
+            self.bind_local(&k);
             let h = self.iter(&k, &it);
             self.block(false)?;
             self.end_iter(h);
+            self.end_scope(mark);
             return Ok(());
         }
         if self.eat("break") || self.eat("continue") {
+            self.frame.terminated = true;
             let (top, end) = self.loops.last().ok_or("loop")?.clone();
             if self.t[self.i - 1].0 == "break"
                 && !matches!(self.at(0), "}" | ";" | "," | "")
@@ -2603,15 +2719,20 @@ impl P {
             let yields = tail && self.at(0) == "}";
             self.i = pos;
             self.need("{")?;
+            let mut all_exit = true;
+            let initial = self.frame.moved.clone();
+            let mut merged = vec![];
             while !self.eat("}") {
+                let mark = self.mark();
                 let c = self.arm(&v)?;
                 self.need("=>")?;
                 let y = self.id();
                 let n = self.id();
                 self.branch(&c, &y, &n);
                 self.label(&y);
-                if self.at(0) == "{" {
-                    self.block(yields)?
+                let exits = if self.at(0) == "{" {
+                    self.block(yields)?;
+                    self.frame.last_exit
                 } else {
                     if yields
                         && !matches!(
@@ -2624,18 +2745,30 @@ impl P {
                     } else {
                         self.stmt(false)?
                     }
-                }
+                    std::mem::take(&mut self.frame.terminated)
+                };
+                all_exit &= exits;
                 self.jump(&end);
                 self.label(&n);
+                self.end_scope(mark);
+                if !exits {
+                    merged.append(&mut self.frame.moved);
+                }
+                self.frame.moved = initial.clone();
                 self.eat(",");
             }
+            self.frame.terminated = all_exit;
+            self.frame.moved.clear();
+            self.join_moves(merged);
             self.jump(&end);
             self.label(&end);
             return Ok(());
         }
         if self.eat("return") {
             let start = self.i;
-            let v = if matches!(self.at(0), "}" | "," | ";") {
+            let v = if matches!(self.at(0), "}" | "," | ";")
+                || self.t[self.i].1 > self.t[start - 1].1 && self.frame.result.is_none()
+            {
                 "0".into()
             } else {
                 self.expr(0)?
@@ -2643,7 +2776,8 @@ impl P {
             if self.frame.result.is_some() && self.i == start {
                 return Err("missing return value".into());
             }
-            self.expect_scalar(start, self.frame.result)?;
+            self.expect_type(start, &v, self.frame.result.as_ref())?;
+            self.frame.terminated = true;
             self.ret(&v);
             return Ok(());
         }
@@ -2651,7 +2785,17 @@ impl P {
             if self.frame.infallible.as_ref() == Some(&self.catch) {
                 return Err("unhandled fail requires a fails clause or a local try".into());
             }
+            let mut ty = self.type_name(0);
+            if let Some((base, _)) = ty.rsplit_once('.') {
+                if self.enums.contains(base) {
+                    ty = base.to_owned();
+                }
+            }
+            if self.records.contains_key(&ty) || self.enums.contains(&ty) {
+                self.check_failure(&ty)?;
+            }
             let e = self.expr(0)?;
+            self.frame.terminated = true;
             self.abort(&e);
             return Ok(());
         }
@@ -2769,7 +2913,18 @@ impl P {
             return self.try_block(tail, lhs);
         }
         let start = self.i;
-        let v = if self.type_name(0) == "std.Default.default" {
+        let v = if declared
+            .as_deref()
+            .is_some_and(|ty| ty.starts_with("Option<") || ty == "Option")
+            && self.eat("try")
+        {
+            self.frame.try_depth += 1;
+            let item = self.expr(10)?;
+            self.frame.try_depth -= 1;
+            let err = self.rt("catch", &[]);
+            let ok = self.val(&format!("icmp eq i64 {err}, 0"));
+            self.val(&format!("select i1 {ok}, i64 {item}, i64 -1"))
+        } else if self.type_name(0) == "std.Default.default" {
             let ty = declared
                 .as_ref()
                 .ok_or("default needs an explicit type")?
@@ -2815,9 +2970,17 @@ impl P {
             self.expr(0)?
         };
         if let Some(k) = lhs {
-            self.expect_scalar(start, declared.as_deref().and_then(Scalar::parse))?;
+            self.expect_type(
+                start,
+                &v,
+                declared
+                    .as_deref()
+                    .and_then(|ty| self.known_type(ty))
+                    .as_ref(),
+            )?;
             if binding {
-                self.declare(&k, declared);
+                let inferred = declared.or_else(|| self.fact(start, &v).map(|t| t.label()));
+                self.declare(&k, inferred);
             }
             let v = if self.u32s.contains(&k) {
                 self.rt("to_u32", &[&v])
@@ -2832,6 +2995,9 @@ impl P {
             let op = self.take()?;
             let rhs_start = self.i;
             let rhs = self.expr(0)?;
+            if op == "=" {
+                self.reinitialize(&v);
+            }
             let val = if op == "=" {
                 rhs
             } else {
@@ -2841,6 +3007,7 @@ impl P {
             if m == "var" {
                 self.expect_scalar(
                     rhs_start,
+                    &val,
                     self.types.get(&a).and_then(|ty| Scalar::parse(ty)),
                 )?;
                 let val = if self.u32s.contains(&a) {
@@ -2850,10 +3017,15 @@ impl P {
                 };
                 self.save(&a, &val)
             } else {
+                self.expect_scalar(
+                    rhs_start,
+                    &val,
+                    self.types.get(&v).and_then(|ty| Scalar::parse(ty)),
+                )?;
                 self.rt(&m, &[&a, &b, &val]);
             }
         } else if tail && self.at(0) == "}" {
-            self.expect_scalar(start, self.frame.result)?;
+            self.expect_type(start, &v, self.frame.result.as_ref())?;
             self.ret(&v)
         }
         Ok(())
@@ -2997,8 +3169,8 @@ impl P {
                     let k = self.take()?;
                     self.need(":")?;
                     let bytes = self.at(0) == "Vec" && self.at(2) == "u8";
-                    let ty = Scalar::parse(self.at(0));
-                    if fields.insert(k.clone(), ty).is_some() {
+                    let ty = self.known_type(&self.type_name(0));
+                    if fields.insert(k.clone(), ty.clone()).is_some() {
                         return Err(format!("duplicate field {name}.{k}"));
                     }
                     self.ty()?;
@@ -3010,7 +3182,7 @@ impl P {
                         } else {
                             self.expr(0)?
                         };
-                        self.expect_scalar(start, ty)?;
+                        self.expect_type(start, &v, ty.as_ref())?;
                         self.put(&o, &k, &v)
                     }
                     self.eat(",");
@@ -3040,7 +3212,7 @@ impl P {
                     return Err(format!("duplicate parameter {k}"));
                 }
                 let ty = self.type_name(1);
-                self.frame.params.push(Scalar::parse(&ty));
+                self.frame.params.push(self.known_type(&ty));
                 self.types.insert(k.clone(), ty);
                 if self.at(1) == "u32" {
                     self.u32s.insert(k.clone());
@@ -3065,9 +3237,18 @@ impl P {
             }
             let value = self.eat("->");
             if value {
-                self.frame.result = Scalar::parse(self.at(0));
+                self.frame.result = self.known_type(&self.type_name(0));
                 self.ty()?
             }
+            self.frame.propagate = self.catch.clone();
+            self.frame.contract = self.contracts.get(&name).cloned().unwrap_or_default();
+            if let Some(layer) = self.current_layer.as_ref().and_then(|k| self.layers.get(k)) {
+                self.frame
+                    .contract
+                    .needs
+                    .extend(layer.needs.iter().cloned());
+            }
+            self.frame.contract.needs = self.expand_services(&self.frame.contract.needs);
             self.frame.infallible = Some(self.catch.clone());
             while self.eat("needs") || self.eat("fails") || self.eat("from") {
                 if self.t[self.i - 1].0 == "fails" && self.at(1) != "}" {
@@ -3093,6 +3274,8 @@ impl P {
         Ok(())
     }
 }
+mod borrow;
+mod effects;
 mod semantics;
 use semantics::{Scalar, Value};
 mod closure;
@@ -3185,7 +3368,8 @@ fn build() -> R<()> {
                 .get(&init.field)
                 .ok_or_else(|| format!("{path}: unknown field"))?
             {
-                ty.check(init.actual).map_err(|e| format!("{path}: {e}"))?;
+                ty.check(init.actual.clone())
+                    .map_err(|e| format!("{path}: {e}"))?;
             }
         }
     }
@@ -3193,7 +3377,7 @@ fn build() -> R<()> {
         if let Some(params) = p.param_types.get(name) {
             for (i, (ty, actual)) in params.iter().zip(actuals).enumerate() {
                 if let Some(ty) = ty {
-                    ty.check(*actual)
+                    ty.check(actual.clone())
                         .map_err(|e| format!("line {line}: {name} argument {}: {e}", i + 1))?;
                 }
             }

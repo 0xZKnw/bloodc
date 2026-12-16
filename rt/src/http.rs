@@ -1,5 +1,5 @@
-// Single-hop requests. Keep the escaped request path intact for signed URLs.
-// Redirect and credential forwarding policy belongs to the Blood caller.
+// Keep the escaped request path intact for signed URLs. Single-hop callers
+// handle redirects themselves. The default HTTPS client follows public URLs.
 use super::*;
 use std::time::Duration;
 use ureq::http::{HeaderName, HeaderValue, Method, Request, Uri};
@@ -95,16 +95,86 @@ fn network_error(e: &io::Error) -> V {
     let err = set(set(obj(), "kind", kind), "message", string(e.to_string()));
     raise(set(error("Network"), "err", err))
 }
+use ureq::tls::{parse_pem, PemItem, RootCerts, TlsConfig};
+use ureq::unversioned::{
+    resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+    transport::{DefaultConnector, NextTimeout},
+};
+
+fn certificates(data: &[u8]) -> io::Result<RootCerts> {
+    let mut certs = vec![];
+    for item in parse_pem(data) {
+        if let PemItem::Certificate(cert) = item.map_err(|_| invalid())? {
+            certs.push(cert);
+        }
+    }
+    if certs.is_empty() {
+        return Err(invalid());
+    }
+    Ok(certs.into())
+}
+pub(super) fn trust_store(data: V) -> io::Result<V> {
+    let [pem] = process::array(data)?.try_into().map_err(|_| invalid())?;
+    let pem = bytes(pem);
+    certificates(&pem)?;
+    Ok(set(obj(), "pem", new(Obj::B(pem))))
+}
+
+#[derive(Debug)]
+struct PublicResolver;
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip.to_canonical() {
+        IpAddr::V4(v) => {
+            !(v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_documentation()
+                || matches!(
+                    v.octets(),
+                    [0 | 224..=255, ..] | [100, 64..=127, ..] | [198, 18 | 19, ..] | [192, 0, 0, _]
+                ))
+        }
+        IpAddr::V6(v) => {
+            matches!(v.segments()[0], 0x2000..=0x3fff)
+                && !matches!(v.segments(), [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..])
+        }
+    }
+}
+impl Resolver for PublicResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addrs = DefaultResolver::default().resolve(uri, config, timeout)?;
+        let mut public = self.empty();
+        for addr in addrs.iter().filter(|a| public_ip(a.ip())) {
+            public.push(*addr);
+        }
+        if public.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(public)
+    }
+}
 fn fetch(req: V, roots: V) -> io::Result<V> {
     let raw = get(req, "url");
     let Ok(uri) = parsed(&text(raw)) else {
         return Ok(raise(set(error("BadUrl"), "url", raw)));
     };
-    if get(req, "allow_private_ips") != 1 || get(req, "max_redirects") != 0 {
+    let public = get(req, "allow_private_ips") != 1;
+    let redirects = match get(req, "max_redirects") {
+        NONE if public => 5,
+        n @ 0..=10 => n,
+        _ => return Err(invalid()),
+    };
+    if !public && redirects != 0 {
         return Err(io::ErrorKind::Unsupported.into());
     }
     if (uri.scheme_str() == Some("http") && get(req, "allow_http") != 1)
-        || (uri.scheme_str() == Some("https") && roots != 1)
+        || (uri.scheme_str() == Some("https") && roots != 1 && get(roots, "pem") == NONE)
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -123,13 +193,26 @@ fn fetch(req: V, roots: V) -> io::Result<V> {
     if timeout == NONE || timeout == 0 {
         return Err(invalid());
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let mut config = ureq::Agent::config_builder()
         .proxy(None)
+        .https_only(get(req, "allow_http") != 1);
+    let pem = get(roots, "pem");
+    if pem != NONE {
+        let tls = TlsConfig::builder()
+            .root_certs(certificates(&bytes(pem))?)
+            .build();
+        config = config.tls_config(tls);
+    }
+    let config = config
         .timeout_global(Some(Duration::from_millis(timeout)))
         .http_status_as_error(false)
-        .max_redirects(0)
-        .build()
-        .into();
+        .max_redirects(redirects as _)
+        .build();
+    let agent = if public {
+        ureq::Agent::with_parts(config, DefaultConnector::default(), PublicResolver)
+    } else {
+        config.into()
+    };
     let mut response = match agent.run(request) {
         Ok(r) => r,
         Err(ureq::Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
@@ -273,5 +356,34 @@ fn connect_errors_preserve_the_network_kind_and_code() {
         let error = call("catch", 0, 0, 0).unwrap();
         assert_eq!(text(get(error, "@tag")), "http.FetchError.Network");
         assert_eq!(get(get(get(error, "err"), "kind"), "code"), code);
+    }
+}
+
+#[test]
+fn public_fetch_policy_and_empty_trust_stores() {
+    for ip in [
+        "127.0.0.1",
+        "0.0.0.0",
+        "10.0.0.1",
+        "100.64.0.1",
+        "169.254.1.1",
+        "192.168.3.4",
+        "::1",
+        "::ffff:127.0.0.1",
+        "fe80::1",
+        "fc00::1",
+        "ff02::1",
+    ] {
+        assert!(!public_ip(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in ["1.1.1.1", "2606:4700:4700::1111"] {
+        assert!(public_ip(ip.parse().unwrap()), "{ip}");
+    }
+    for data in [
+        b"".as_slice(),
+        b"not a bundle",
+        b"-----BEGIN CERTIFICATE-----\nbad",
+    ] {
+        assert!(certificates(data).is_err());
     }
 }

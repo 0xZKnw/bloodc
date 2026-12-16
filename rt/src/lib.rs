@@ -301,68 +301,41 @@ fn norm(p: &str) -> String {
     for c in Path::new(p).components() {
         match c {
             Component::ParentDir => {
-                path.pop();
+                if path.file_name().is_some() {
+                    path.pop();
+                } else if !path.has_root() {
+                    path.push("..");
+                }
             }
             Component::CurDir => {}
             _ => path.push(c),
         }
     }
+    if path.as_os_str().is_empty() {
+        return ".".into();
+    }
     path.to_string_lossy().into_owned()
 }
-#[cfg(unix)]
-fn attrs(path: &str) -> io::Result<V> {
-    let p = CString::new(path)?;
-    let mut names = vec![0u8; 65536];
-    let mut out = vec![];
-    // Both calls are bounded by the allocated buffers. Keep symlinks intact.
-    unsafe {
-        #[cfg(target_os = "macos")]
-        let n = libc::listxattr(
-            p.as_ptr(),
-            names.as_mut_ptr().cast(),
-            names.len(),
-            libc::XATTR_NOFOLLOW,
-        );
-        #[cfg(target_os = "linux")]
-        let n = libc::llistxattr(p.as_ptr(), names.as_mut_ptr().cast(), names.len());
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for key in names[..n as usize]
-            .split(|x| *x == 0)
-            .filter(|k| !k.is_empty())
-        {
-            let k = CString::new(key)?;
-            let mut data = vec![0; 65536];
-            #[cfg(target_os = "macos")]
-            let n = libc::getxattr(
-                p.as_ptr(),
-                k.as_ptr(),
-                data.as_mut_ptr().cast(),
-                data.len(),
-                0,
-                libc::XATTR_NOFOLLOW,
-            );
-            #[cfg(target_os = "linux")]
-            let n = libc::lgetxattr(p.as_ptr(), k.as_ptr(), data.as_mut_ptr().cast(), data.len());
-            if n < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            data.truncate(n as usize);
-            out.push(set(
-                set(obj(), "name", string(k.to_string_lossy())),
-                "value",
-                new(Obj::B(data)),
-            ));
-        }
+
+#[test]
+fn lexical_normalization_preserves_relative_roots() {
+    for (input, expected) in [
+        (".", "."),
+        ("./.", "."),
+        ("a/..", "."),
+        ("a/../../b", "../b"),
+        ("../../a", "../../a"),
+        ("/../x", "/x"),
+    ] {
+        assert_eq!(norm(input), expected);
+        assert_eq!(norm(&norm(input)), expected);
     }
-    Ok(list(out))
 }
 fn raise(e: V) -> V {
     with(|s| s.error = e);
     NONE
 }
-fn malformed_number() -> V {
+fn malformed() -> V {
     raise(set(obj(), "@tag", string("std.Malformed")))
 }
 // Keep common operators out of the platform and library dispatch paths.
@@ -468,6 +441,8 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         }),
         #[cfg(unix)]
         _ if op.starts_with("http.") => http::invoke(op, a, b)?,
+        #[cfg(unix)]
+        "tls.TrustStore.from_pem" => http::trust_store(a)?,
         "tls.TrustStore.system" => 1,
         "tls.TrustStore.new" => 0,
         "std.enc.hex_digit_lower" => *b"0123456789abcdef"
@@ -496,7 +471,7 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             }
             u64::from_str_radix(&t(), radix as u32)
                 .map(|v| int(v as i128))
-                .unwrap_or_else(|_| malformed_number())
+                .unwrap_or_else(|_| malformed())
         }
         "append_copy" => {
             let items = access(b, |o| o.clone());
@@ -730,7 +705,7 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.num.parse_u64" => t()
             .parse::<u64>()
             .map(|n| int(n as i128))
-            .unwrap_or_else(|_| malformed_number()),
+            .unwrap_or_else(|_| malformed()),
         "std.text.parse_u64" => t().parse::<u64>().map(|n| int(n as i128)).unwrap_or(NONE),
         "drop_front" => {
             if b > len(a) {
@@ -796,6 +771,18 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             }
         }
         "parse_json" => wire::dynamic(&serde_json::from_str(&t())?),
+        "json_lookup" => {
+            let key = u();
+            if a == NONE || a < H {
+                return Ok(malformed());
+            }
+            access(a, |o| match o {
+                Obj::M(m) => m.get(&key).copied(),
+                Obj::L(v) => v.get(b as usize).copied(),
+                _ => None,
+            })
+            .unwrap_or_else(malformed)
+        }
         "lookup" => {
             if a == NONE || a < H {
                 NONE
@@ -860,12 +847,12 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             .and_then(|v| v.parse::<f64>().ok())
         {
             Some(f) => new(Obj::F(f)),
-            None => malformed_number(),
+            None => malformed(),
         },
         "std.num.parse_f64" => t()
             .parse::<f64>()
             .map(|v| new(Obj::F(v)))
-            .unwrap_or_else(|_| malformed_number()),
+            .unwrap_or_else(|_| malformed()),
         "is_str" => yes(a >= H && a != NONE && matches_type_string(a)),
         "std.json.object" => obj(),
         "finish" if a >= H && a != NONE => {
@@ -1117,11 +1104,11 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         }
         "catch" => with(|s| std::mem::take(&mut s.error)),
         "fail" => raise(a),
-        "execute_plan" => raise(set(
-            obj(),
-            "why",
-            string("unsupported: only local tagged scratch builds"),
-        )),
+        "as_ptr" => a, // retain an arena handle, never expose a host pointer
+        #[cfg(unix)]
+        "std.os.EINVAL" => libc::EINVAL as V,
+        #[cfg(unix)]
+        "std.os.ENOTSUP" => libc::ENOTSUP as V,
         "list" => list(vec![]),
         "std.bytes.Bytes.with_capacity" => new(Obj::B(vec![])),
         "bytes" | "std.bytes.Bytes.zeroed" => new(Obj::B(vec![0; a as usize])),
@@ -1682,8 +1669,6 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             list(v)
         }
         "std.sys.Fs.read_link" => string(fs::read_link(t())?.to_string_lossy()),
-        #[cfg(unix)]
-        "attributes" => attrs(&t())?,
         "std.sys.Fs.read" => new(Obj::B(fs::read(t())?)),
         "std.sys.Fs.read_text" => string(fs::read_to_string(t())?),
         "std.sys.Fs.exists" => yes(Path::new(&t()).try_exists()?),
@@ -1699,9 +1684,6 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.sys.BATCH_GUARD_BITS" => unix::guard_bits(),
         #[cfg(unix)]
         "std.sys.ProcSys.sigmask" | "std.sys.ProcSys.sigpending" => unix::signals(op, a, b, c)?,
-        #[cfg(unix)]
-        "unix.arc4random" | "unix.utimensat" | "unix.symlink" | "unix.chmod" | "unix.lchown"
-        | "unix.link" => unix::invoke(op, a)?,
         #[cfg(unix)]
         "std.os.AT_FDCWD" => libc::AT_FDCWD as u32 as V,
         #[cfg(unix)]
@@ -1798,6 +1780,8 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             use std::os::unix::fs::OpenOptionsExt;
             let file = if b == libc::O_RDONLY as V || b == (libc::O_RDONLY | libc::O_CLOEXEC) as V {
                 fs::File::open(t())?
+            } else if b == libc::O_WRONLY as V {
+                fs::OpenOptions::new().write(true).open(t())?
             } else if b == (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) as V {
                 fs::OpenOptions::new()
                     .write(true)
@@ -1975,6 +1959,7 @@ pub unsafe extern "C" fn rt(p: *const i8, a: V, b: V, c: V) -> V {
         let err = set(set(obj(), "kind", kind), "path", a);
         set(err, "message", string(e.to_string()));
         if op.starts_with("std.os.")
+            || op.starts_with("unix.")
             || op.starts_with("std.sys.ProcSys.")
             || op == "std.sys.close_on_exec"
         {

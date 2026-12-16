@@ -1,4 +1,4 @@
-fn main() -> u8 {
+fn main() -> u8 fails { thorn.Problem } {
  if !word("rust-tool2") || word("2bad") {return 1}
  if !valid_version("v1.2.3+arm64") || valid_version("..") {return 2}
  if !relative("bin/thorn") || relative("../bad") {return 3}

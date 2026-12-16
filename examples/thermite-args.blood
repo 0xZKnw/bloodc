@@ -1,4 +1,4 @@
-fn main() -> u8 {
+fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { thermite.Usage } {
  let raw = thermite.raw_args()
  if raw.len() == 0 || thermite.has_str(raw,"--help") {thermite.say(thermite.USAGE);return 0}
  let a = thermite.parse_args(raw)?

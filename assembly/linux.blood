@@ -188,6 +188,7 @@ fn namespace_child(fd: i32, root: str, cwd: str, argv: Vec<str>, env: Vec<str>, 
 fn run_isolated(ws: Workspace, root: str, cwd: str, argv: Vec<str>, env: Vec<str>, offline: bool)
     needs { LinuxBuild, std.os.Libc, std.sys.Stdio } fails { Invalid }
 {
+    if !std.os.linux() { fail Invalid { why: "RUN requires Linux namespaces" } }
     if argv.len() == 0 || argv.len() >= 1024 || argv[0] == "" { fail Invalid { why: "invalid RUN arguments" } }
     let fds = std.sys.PipePair { read: -1, write: -1 }
     let _ = LinuxBuild.pair(1, 0x80001, 0, mut fds) ?? fail Invalid { why: "RUN sync socket failed" }

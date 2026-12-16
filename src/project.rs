@@ -106,6 +106,8 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
             p.service(&tokens[i + 2..]);
             if !scope.is_empty() {
                 let prefix = &tokens[i + 2].0;
+                p.service_owners
+                    .insert(prefix.clone(), format!("{scope}.{prefix}"));
                 for service in p
                     .services
                     .keys()
@@ -161,6 +163,17 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
             i += 2;
             key += ".";
             key += &tokens[i].0
+        }
+        if matches!(k, "struct" | "enum")
+            && (start > 0 && tokens[start - 1].0 == "copy"
+                || start >= 5 && tokens[start - 5..start].iter().any(|t| t.0 == "Copy"))
+        {
+            p.copy_types
+                .insert(if scope.is_empty() || key.contains('.') {
+                    key.clone()
+                } else {
+                    format!("{scope}.{key}")
+                });
         }
         if let Some(ext) = export.take() {
             let qualified = if scope.is_empty() || key.contains('.') {
@@ -362,6 +375,23 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
     for (k, u) in &defs {
         if u.len() == 1 && u[0].tokens[0].0 == "fn" {
             let ts = &u[0].tokens;
+            let mut contract = effects::Contract::parse(ts);
+            let ns = &u[0].scope;
+            if !ns.is_empty() {
+                for set in [&mut contract.needs, &mut contract.fails] {
+                    *set = std::mem::take(set)
+                        .into_iter()
+                        .map(|name| {
+                            if name.contains('.') || name == "TestFailure" {
+                                name
+                            } else {
+                                format!("{ns}.{name}")
+                            }
+                        })
+                        .collect();
+                }
+            }
+            p.contracts.insert(k.clone(), contract);
             if k.contains('.') {
                 p.methods
                     .insert(k.clone(), ts.get(3).is_some_and(|x| x.0 == "mut"));
@@ -529,7 +559,14 @@ fn index_layer(
     if q.eat("=") {
         q.need("{")?;
         while !q.eat("}") {
-            layer.group.push(q.path_name()?);
+            let key = q.path_name()?;
+            layer
+                .group
+                .push(if !key.contains('.') && !scope.is_empty() {
+                    format!("{scope}.{key}")
+                } else {
+                    key
+                });
             q.eat(",");
         }
     } else {
@@ -548,6 +585,7 @@ fn index_layer(
             }
         }
         if q.eat("needs") {
+            layer.needs = effects::Contract::parse(&q.t[q.i - 1..]).needs;
             q.skip("{", "}")?;
         }
         q.need("{")?;

@@ -9,6 +9,7 @@ test: all
 	./target/release/bloodc tests/regression.blood
 	./target/program
 	python3 assembly/verify.py "$(CURDIR)/target/bpack"
+	python3 tests/bpack.py "$(CURDIR)/target/bpack"
 	./target/release/bloodc tests/hello.blood
 	./target/program
 	./target/release/bloodc assembly $(FLAGS)

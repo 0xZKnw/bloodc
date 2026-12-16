@@ -1,23 +1,24 @@
 use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
-pub fn invoke(op: &str, args: V) -> io::Result<V> {
-    let args = access(args, |o| if let Obj::L(v) = o { v.clone() } else { vec![] });
+pub fn invoke(op: &str, args: &[V]) -> io::Result<V> {
     let bad = || io::Error::from(io::ErrorKind::InvalidInput);
-    match (op, args.as_slice()) {
-        ("unix.arc4random", []) => {
+    match (op, args) {
+        ("llistxattr", [path, dst]) => return xattr(*path, None, *dst),
+        ("lgetxattr", [path, key, dst]) => return xattr(*path, Some(*key), *dst),
+        ("arc4random", []) => {
             let mut bytes = [0; 4];
             fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
             return Ok(u32::from_ne_bytes(bytes) as V);
         }
-        ("unix.chmod", [path, mode]) => {
+        ("chmod", [path, mode]) => {
             fs::set_permissions(text(*path), fs::Permissions::from_mode(*mode as u32))?
         }
-        ("unix.link", [src, dst]) => fs::hard_link(text(*src), text(*dst))?,
-        ("unix.lchown", [path, uid, gid]) => {
+        ("link", [src, dst]) => fs::hard_link(text(*src), text(*dst))?,
+        ("lchown", [path, uid, gid]) => {
             std::os::unix::fs::lchown(text(*path), Some(*uid as u32), Some(*gid as u32))?
         }
-        ("unix.symlink", [target, link]) => symlink(text(*target), text(*link))?,
-        ("unix.utimensat", [fd, path, times, flags]) => {
+        ("symlink", [target, link]) => symlink(text(*target), text(*link))?,
+        ("utimensat", [fd, path, times, flags]) => {
             let path = CString::new(text(*path)).map_err(|_| bad())?;
             let value = |key| {
                 let v = get(*times, key);
@@ -47,6 +48,57 @@ pub fn invoke(op: &str, args: V) -> io::Result<V> {
         _ => return Err(bad()),
     }
     Ok(0)
+}
+
+fn xattr(path: V, key: Option<V>, dst: V) -> io::Result<V> {
+    let path = CString::new(text(path))?;
+    let key = key.map(|k| CString::new(text(k))).transpose()?;
+    let bad = || io::Error::from(io::ErrorKind::InvalidInput);
+    if dst < H || dst == NONE {
+        return Err(bad());
+    }
+    access(dst, |o| {
+        let mut temp = Vec::new();
+        let data = match o {
+            Obj::B(v) => v,
+            Obj::L(v) => {
+                temp = vec![0; v.len()];
+                &mut temp
+            }
+            _ => return Err(bad()),
+        };
+        let p = path.as_ptr();
+        let buf = data.as_mut_ptr();
+        let len = data.len();
+        // SAFETY: paths are live C strings. Both platforms receive the exact
+        // buffer capacity and must never follow an image symlink.
+        let n = unsafe {
+            #[cfg(target_os = "linux")]
+            match key {
+                None => libc::llistxattr(p, buf.cast(), len),
+                Some(k) => libc::lgetxattr(p, k.as_ptr(), buf.cast(), len),
+            }
+            #[cfg(target_os = "macos")]
+            match key {
+                None => libc::listxattr(p, buf.cast(), len, libc::XATTR_NOFOLLOW),
+                Some(k) => libc::getxattr(p, k.as_ptr(), buf.cast(), len, 0, libc::XATTR_NOFOLLOW),
+            }
+        };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            let n = n as usize;
+            if n > len {
+                return Err(bad());
+            }
+            if let Obj::L(v) = o {
+                for (item, byte) in v.iter_mut().zip(&temp[..n]) {
+                    *item = V::from(*byte);
+                }
+            }
+            Ok(n as V)
+        }
+    })
 }
 
 pub fn guard_bits() -> V {

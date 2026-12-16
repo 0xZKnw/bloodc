@@ -32,7 +32,11 @@ impl P {
                     continue;
                 }
                 let arity = match foreign {
-                    "chmod" | "symlink" | "link" => 2,
+                    "read" if tokens[i..end].iter().filter(|t| t.0 == ":").count() == 2 => 2,
+                    "clearenv" => 0,
+                    "llistxattr" | "execvp" | "umount2" | "dup2" | "chmod" | "symlink" | "link" => {
+                        2
+                    }
                     "utimensat" => 4,
                     "arc4random" | "getuid" | "getgid" | "fork" => 0,
                     "pipe" | "close" | "chdir" | "umask" | "_exit" | "unshare" | "chroot" => 1,
@@ -41,8 +45,8 @@ impl P {
                     | "sethostname"
                     | "posix_spawn_file_actions_addclosefrom_np"
                     | "posix_spawn_file_actions_addinherit_np" => 2,
-                    "lchown" | "fcntl" | "open" | "renamex_np" | "poll" | "read" | "execve"
-                    | "waitpid" => 3,
+                    "lgetxattr" | "socket" | "syscall" | "ioctl" | "setenv" | "lchown"
+                    | "fcntl" | "open" | "renamex_np" | "poll" | "read" | "execve" | "waitpid" => 3,
                     "write" => {
                         if tokens[i..end].iter().any(|t| t.0 == "mut") {
                             3
@@ -59,8 +63,13 @@ impl P {
                 };
                 if tokens[i..end].iter().filter(|t| t.0 == ":").count() == arity {
                     self.prefixes.insert(service.clone());
+                    let prefix = if tokens[i..end].iter().any(|t| t.0 == "fails") {
+                        "checked."
+                    } else {
+                        ""
+                    };
                     self.services
-                        .insert(key, (format!("unix.{foreign}"), arity));
+                        .insert(key, (format!("unix.{prefix}{foreign}"), arity));
                 }
             }
             i = end + 1;
@@ -72,6 +81,13 @@ impl P {
         let args = self.args()?;
         if args.len() != n {
             return Err(format!("{key}: expected {n} arguments"));
+        }
+        if let Some((service, _)) = key.rsplit_once('.') {
+            self.require_service(
+                self.service_owners
+                    .get(service)
+                    .map_or(service, String::as_str),
+            )?;
         }
         if let Some(signature) = host_signature(&op) {
             return self.host_call(&op, &signature, args);
@@ -109,7 +125,10 @@ impl P {
                     let eq = self.cmp("eq", value, expected);
                     ok = self.val(&format!("and i64 {eq}, {ok}"));
                 }
-                ("List", "items") | ("Bool", "value") => self.save(&field, value),
+                ("List", "items") | ("Bool", "value") => {
+                    let name = if self.eat(":") { self.take()? } else { field };
+                    self.save(&name, value)
+                }
                 ("Object", "keys" | "values") => {
                     let vec = self.rt(
                         if field == "keys" {
@@ -119,7 +138,8 @@ impl P {
                         },
                         &[value],
                     );
-                    self.save(&field, &vec)
+                    let name = if self.eat(":") { self.take()? } else { field };
+                    self.save(&name, &vec)
                 }
                 _ => return Err(format!("unknown pattern field {field}")),
             }

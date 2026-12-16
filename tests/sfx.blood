@@ -1,4 +1,4 @@
-fn main() -> u8 {
+fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
  let buf: [f32; 256] = [0.0; 256]
  if hexsfx.sfx_render(mut buf, 1000.0, 0, 1.0, 0.25) != 1 { return 1 }
  let id = std.text.parse_u64(std.sys.Env.arg(0) ?? "0") ?? 0

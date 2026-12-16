@@ -102,7 +102,7 @@ fn pull_blobs(mut r: Registry, ws: Workspace, manifest: std.json.Value)
     // registry and parsed trust roots, then publish verified blobs atomically.
     while i < work.len() || active.len() > 0 {
         if !failed && i < work.len() && can_start(active.len(), bytes, work[i].size) {
-            let pid = LinuxBuild.fork() ?? -1
+            let pid = if std.os.linux() { LinuxBuild.fork() ?? -1 } else { -1 }
             if pid == 0 {
                 let status = try {
                     fetch_blob(mut r, ws, work[i])?
@@ -177,7 +177,7 @@ fn base_manifest(job: Build, ws: Workspace, name: str) -> std.json.Value needs {
         }
     }
     std.sys.Stdio.eprintln("pulling $name")
-    let pem = std.sys.Fs.read("/etc/ssl/certs/ca-certificates.crt")?
+    let pem = std.sys.Fs.read("/etc/ssl/certs/ca-certificates.crt") ?? std.sys.Fs.read("/etc/ssl/cert.pem")?
     let roots = tls.TrustStore.from_pem(pem.view_of()) ?? fail Invalid { why: "invalid CA bundle" }
     let r = Registry { roots, endpoint: host, repo: spec.before.clone() }
     for _ in 0..4 {

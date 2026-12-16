@@ -5,13 +5,15 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scalar {
     Int(bool, u8),
+    Number,
     Float,
     Bool,
     Str,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Value {
+    Record(String),
     Typed(Scalar),
     Integer(i128),
 }
@@ -27,6 +29,8 @@ fn fits(n: i128, signed: bool, bits: u8) -> bool {
 impl Scalar {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
+            "{integer}" => Some(Self::Number),
+            "float" => Some(Self::Float),
             "bool" => Some(Self::Bool),
             "str" => Some(Self::Str),
             "f32" | "f64" => Some(Self::Float),
@@ -36,9 +40,10 @@ impl Scalar {
             _ => None,
         }
     }
-    fn label(self) -> String {
+    pub fn label(self) -> String {
         match self {
             Self::Int(s, bits) => format!("{}{bits}", if s { 'i' } else { 'u' }),
+            Self::Number => "{integer}".into(),
             Self::Bool => "bool".into(),
             Self::Str => "str".into(),
             Self::Float => "float".into(),
@@ -47,12 +52,17 @@ impl Scalar {
     pub fn check(self, actual: Option<Value>) -> R<()> {
         let got = match actual {
             None => return Ok(()),
+            Some(Value::Record(name)) => name,
             Some(Value::Typed(ty)) if ty == self => return Ok(()),
+            Some(Value::Typed(Self::Number)) if matches!(self, Self::Int(..) | Self::Float) => {
+                return Ok(())
+            }
+            Some(Value::Typed(Self::Int(..))) if self == Self::Number => return Ok(()),
             Some(Value::Typed(ty)) => ty.label(),
             Some(Value::Integer(n)) => match self {
                 Self::Int(s, b) if fits(n, s, b) => return Ok(()),
                 Self::Int(..) => return Err(format!("{n} out of range for {}", self.label())),
-                Self::Float => return Ok(()),
+                Self::Float | Self::Number => return Ok(()),
                 _ => "integer".into(),
             },
         };
@@ -79,9 +89,16 @@ pub fn integer(text: &str) -> R<(u64, Option<Scalar>)> {
 
 #[derive(Default)]
 pub struct Frame {
-    pub result: Option<Scalar>,
+    pub contract: effects::Contract,
+    pub propagate: String,
+    pub try_depth: usize,
+    pub providers: Vec<BTreeSet<String>>,
+    pub moved: Vec<borrow::Place>,
+    pub terminated: bool,
+    pub last_exit: bool,
+    pub result: Option<Value>,
     pub infallible: Option<String>,
-    pub params: Vec<Option<Scalar>>,
+    pub params: Vec<Option<Value>>,
     pub slots: BTreeSet<String>,
     pub names: HashMap<String, String>,
     bindings: Vec<Binding>,
@@ -106,7 +123,7 @@ impl P {
     pub fn condition(&mut self) -> R<String> {
         let start = self.i;
         let v = self.expr(0)?;
-        self.expect_scalar(start, Some(Scalar::Bool))?;
+        self.expect_scalar(start, &v, Some(Scalar::Bool))?;
         Ok(v)
     }
 
@@ -124,7 +141,23 @@ impl P {
 
     pub fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let mark = self.frame.bindings.len();
+        let before = self.frame.moved.clone();
+        let outer = std::mem::take(&mut self.frame.terminated);
         let value = f(self)?;
+        if self.frame.terminated {
+            self.frame.moved = before;
+        }
+        self.frame.last_exit = self.frame.terminated;
+        self.frame.terminated = outer;
+        self.end_scope(mark);
+        Ok(value)
+    }
+
+    pub fn mark(&self) -> usize {
+        self.frame.bindings.len()
+    }
+
+    pub fn end_scope(&mut self, mark: usize) {
         for binding in self.frame.bindings.drain(mark..).rev() {
             let Binding {
                 name,
@@ -133,7 +166,9 @@ impl P {
                 ty,
                 u32,
             } = binding;
-            self.frame.names.remove(&name);
+            if let Some(slot) = self.frame.names.remove(&name) {
+                self.frame.moved.retain(|p| p.slot != slot);
+            }
             if let Some(slot) = previous {
                 self.frame.names.insert(name.clone(), slot);
             }
@@ -149,7 +184,6 @@ impl P {
                 self.u32s.insert(name);
             }
         }
-        Ok(value)
     }
 
     // Only classify a whole atomic expression. In particular, never infer the
@@ -191,9 +225,36 @@ impl P {
         Some(Value::Typed(ty))
     }
 
-    pub fn expect_scalar(&self, start: usize, ty: Option<Scalar>) -> R<()> {
+    pub fn known_type(&self, name: &str) -> Option<Value> {
+        if let Some(t) = Scalar::parse(name) {
+            return Some(Value::Typed(t));
+        }
+        let full = format!("{}.{name}", self.scope);
+        let canonical = self
+            .aliases
+            .get(&full)
+            .or_else(|| self.aliases.get(name))
+            .map_or(name, String::as_str);
+        self.records
+            .contains_key(canonical)
+            .then(|| Value::Record(canonical.to_owned()))
+    }
+    pub fn expect_type(&self, start: usize, v: &str, ty: Option<&Value>) -> R<()> {
         if let Some(expected) = ty {
-            expected.check(self.scalar(start))?;
+            expected.check(self.fact(start, v))?;
+        }
+        Ok(())
+    }
+    pub fn fact(&self, start: usize, v: &str) -> Option<Value> {
+        self.scalar(start).or_else(|| {
+            let ty = self.types.get(v)?;
+            self.known_type(ty)
+        })
+    }
+
+    pub fn expect_scalar(&self, start: usize, v: &str, ty: Option<Scalar>) -> R<()> {
+        if let Some(expected) = ty {
+            expected.check(self.fact(start, v))?;
         }
         Ok(())
     }
@@ -230,4 +291,73 @@ fn integer_boundaries() {
     assert!(integer("0xffffffffffffffffu64").is_ok());
     assert!(integer("18446744073709551616").is_err());
     assert!(integer("1u8i8").is_err());
+}
+
+impl Value {
+    pub fn label(&self) -> String {
+        match self {
+            Value::Record(name) => name.clone(),
+            Value::Integer(_) => Scalar::Number.label(),
+            Value::Typed(t) => t.label(),
+        }
+    }
+    pub fn check(&self, actual: Option<Value>) -> R<()> {
+        if let Value::Typed(t) = self {
+            return t.check(actual);
+        }
+        if let Some(value) = actual {
+            if self.label() != value.label() {
+                return Err(format!(
+                    "expected {}, found {}",
+                    self.label(),
+                    value.label()
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn kind(self) -> Option<Scalar> {
+        match self {
+            Value::Integer(_) => Some(Scalar::Number),
+            Value::Typed(t) => Some(t),
+            Value::Record(_) => None,
+        }
+    }
+}
+pub fn binary(op: &str, left: Option<Value>, right: Option<Value>) -> R<Option<Scalar>> {
+    let a = left.and_then(Value::kind);
+    let b = right.and_then(Value::kind);
+    match op {
+        "==" | "!=" => {
+            if let (Some(a), Some(b)) = (a, b) {
+                if a != b
+                    && (matches!(a, Scalar::Bool | Scalar::Str)
+                        || matches!(b, Scalar::Bool | Scalar::Str))
+                {
+                    return Err(format!("cannot compare {} with {}", a.label(), b.label()));
+                }
+            }
+            Ok(Some(Scalar::Bool))
+        }
+        "is" => Ok(Some(Scalar::Bool)),
+        ".." => Ok(None),
+        _ => {
+            for t in [a, b].into_iter().flatten() {
+                if matches!(t, Scalar::Bool | Scalar::Str)
+                    || (t == Scalar::Float && matches!(op, "|" | "^" | "&" | "<<" | ">>"))
+                {
+                    return Err(format!("operator {op} does not accept {}", t.label()));
+                }
+            }
+            if matches!(op, "<" | "<=" | ">" | ">=") {
+                return Ok(Some(Scalar::Bool));
+            }
+            Ok(match (a, b) {
+                (Some(Scalar::Number), b) => b,
+                (a, Some(Scalar::Number)) => a,
+                (Some(a), Some(b)) if a == b => Some(a),
+                _ => None,
+            })
+        }
+    }
 }

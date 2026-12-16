@@ -1,6 +1,6 @@
 namespace demo
 fn square(n: u64) -> u64 { n * n }
-pub fn main() -> u8 {
+pub fn main() -> u8 needs { std.sys.Stdio } {
     let x = square(7)
     std.sys.Stdio.eprintln("Blood: $x")
     if x != 49 { return 1 }

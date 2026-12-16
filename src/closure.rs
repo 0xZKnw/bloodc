@@ -61,6 +61,7 @@ impl P {
         }
         swap_locals!();
         self.start();
+        self.frame.contract = outer.frame.contract.clone();
         self.save(&arg, "%arg_input");
         for (idx, key) in captures.iter().enumerate() {
             let value = self.rt("index", &["%arg_env", &(idx + 1).to_string()]);

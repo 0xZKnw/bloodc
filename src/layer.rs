@@ -5,6 +5,7 @@ use super::*;
 
 #[derive(Clone, Default)]
 pub struct Layer {
+    pub needs: BTreeSet<String>,
     pub services: Vec<String>,
     pub methods: Vec<String>,
     pub initializers: Vec<(String, Vec<Tok>)>,
@@ -21,12 +22,14 @@ impl P {
         Ok(name)
     }
     pub fn provide(&mut self) -> R<String> {
+        self.frame.providers.push(self.frame.contract.needs.clone());
         let saved = self.rt("layer_enter", &[]);
         self.need("{")?;
         let mut pending = Vec::new();
         while !self.eat("}") {
             let mut layer = self.path_name()?;
             if self.eat("=") {
+                self.provide_service(&layer);
                 layer = self.path_name()?;
             }
             pending.push(layer);
@@ -40,7 +43,9 @@ impl P {
             if !seen.insert(name.clone()) {
                 continue;
             }
+            self.provide_service(&name);
             let name = self.aliases.get(&name).cloned().unwrap_or(name);
+            self.provide_service(&name);
             let Some(layer) = self.layers.get(&name).cloned() else {
                 continue;
             };
@@ -53,6 +58,7 @@ impl P {
                 self.layer_methods.insert(format!("{name}.{m}"));
             }
             for service in &layer.services {
+                self.provide_service(service);
                 if service.starts_with("std.") {
                     if service == "std.sys.Env" && layer.methods.iter().any(|m| m == "var") {
                         let target = format!("{name}.var");
@@ -110,6 +116,7 @@ impl P {
     }
 
     pub fn restore_env(&mut self, saved: String) {
+        self.frame.contract.needs = self.frame.providers.pop().expect("balanced provide");
         self.rt("layer_leave", &[&saved]);
     }
     pub fn route_dispatch(&self) -> R<String> {
