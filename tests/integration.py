@@ -41,6 +41,15 @@ for name,patterns in filters.items():
             assert "assertion failed" in execute(program,fail=True)
             path.write_text(original)
             print("PASS upstream + inverted assertion:",pattern,flush=True)
+for pattern in ("floats print as serde_json", "canonical order is recursive",
+                "pretty and compact are", "a place names its module",
+                "an armed switch fires", "a handle goes where",
+                "a question about null or truthiness", "S3 CAS retries",
+                "a pending number has text", "member views and dig",
+                "token numbers are matched"):
+    build(base/"thermite","--test",pattern)
+    execute(program)
+    print("PASS upstream:",pattern,flush=True)
 for name,tool in [('thorn','thorn-search'),('thermite','thermite-args'),('casket','casket-plan')]:
     build(base/name,"--driver","examples/"+tool+".blood")
     shutil.copy2(program,bin/tool)

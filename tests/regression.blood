@@ -1,0 +1,62 @@
+namespace regression
+
+fn cleanup(mut n: u64, early: bool) {
+    defer { n = n * 10 + 1 }
+    if early { return }
+    defer { n = n * 10 + 2 }
+}
+
+struct Frame { value: i32 }
+struct Stack { frames: Vec<Frame>, buckets: Vec<i32> }
+
+service Read { fn read() -> u64; }
+layer First: Read { fn read() -> u64 { 1 } }
+layer Second: Read { fn read() -> u64 { 2 } }
+fn read_number() -> u64 needs { Read } { Read.read() }
+fn scoped() -> u64 {
+    scope {
+        let task = fork { 42u64 }
+        task.join_ok() ?? 0u64
+    }
+}
+
+pub fn main() -> u8 {
+    let stack = Stack { frames: [], buckets: Vec.filled(3, -1i32) }
+    stack.frames.clear()
+    stack.frames.push(Frame { value: 12345 })
+    assert stack.frames[0].value == 12345 && stack.buckets[2] == -1i32
+    let builder = std.text.with_capacity(2)
+    builder.push_byte(65u8)
+    assert builder == "A"
+    assert scoped() == 42
+    provide { First } {
+        assert read_number() == 1
+        provide { Second } { assert read_number() == 2 }
+        assert read_number() == 1
+    }
+    let n: u64 = 0
+    cleanup(mut n, true)
+    assert n == 1
+    cleanup(mut n, false)
+    assert n == 121
+    let (a, b) = (2, 3)
+    assert a + b == 5
+    let sign: u64 = 9223372036854775808u64
+    assert (-0.0).to_bits() == sign
+    assert 0.0.to_bits() == 0
+    assert 18446744073709551615u64 > sign
+    assert -1 < 0
+    assert (-42).min(0) == -42
+    assert sign.max(1) == sign
+    let values: Map<str, u64> = Map.new()
+    let _ = values.put("entry", 0)
+    assert values.lookup_str("entry") == .Some(0)
+    let _ = values.put("entry", sign)
+    assert values.lookup_str("entry") == .Some(sign)
+    assert values.lookup_str("absent").is_none()
+    assert values.keys_view().len() == 1
+    let units = std.utf16.utf8_to_utf16("é😀")
+    assert units.len() == 3
+    assert units[0] == 233 && units[1] == 55357 && units[2] == 56832
+    0u8
+}

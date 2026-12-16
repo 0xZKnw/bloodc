@@ -1,4 +1,28 @@
+#[cfg(unix)]
+mod archive;
+mod arena;
+#[cfg(unix)]
+mod codec;
+mod graph;
+#[cfg(unix)]
+mod http;
+mod lanes;
+#[cfg(unix)]
+mod net;
+mod numeric;
+#[cfg(unix)]
+mod posix;
+#[cfg(unix)]
+mod process;
+#[cfg(unix)]
+mod tasks;
+use numeric::{bits, int, integer};
+#[cfg(unix)]
 mod unix;
+#[cfg(target_arch = "wasm32")]
+mod wasm;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 mod wire;
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,16 +32,18 @@ use std::{
     ffi::{CStr, CString},
     fs,
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
 type V = u64;
-type TemporaryDirs = Map<V, String>;
 const NONE: V = V::MAX;
 const H: V = 1 << 63;
 #[derive(Clone, Debug)]
 enum Obj {
+    #[cfg(unix)]
+    Mailbox(std::sync::Arc<tasks::Mailbox>),
+    Sha512(Box<sha2::Sha512>),
     F(f64),
+    Int(i128),
     Cell(V),
     S(String),
     B(Vec<u8>),
@@ -26,11 +52,24 @@ enum Obj {
 }
 #[derive(Default)]
 struct State {
+    roots: arena::Roots,
+    #[cfg(unix)]
+    tasks: tasks::Tasks,
+    #[cfg(unix)]
+    supervisor: process::Supervisor,
+    #[cfg(unix)]
+    sockets: Map<V, net::Socket>,
+    layers: Map<String, V>,
+    bindings: Vec<Map<String, V>>,
+    boxes: Map<V, V>,
+    next_box: V,
     objs: Vec<Obj>,
+    #[cfg(unix)]
+    actions: Map<V, process::Files>,
+    #[cfg(unix)]
+    attrs: Map<V, process::Settings>,
     error: V,
     files: Map<V, fs::File>,
-    temps: TemporaryDirs,
-    frames: Vec<Vec<V>>,
 }
 thread_local! {static ST:RefCell<State>=RefCell::default();}
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -38,8 +77,13 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
 }
 fn new(o: Obj) -> V {
     with(|s| {
-        s.objs.push(o);
-        H + s.objs.len() as V - 1
+        if let Some(i) = s.roots.free.pop() {
+            s.objs[i] = o;
+            H + i as V
+        } else {
+            s.objs.push(o);
+            H + s.objs.len() as V - 1
+        }
     })
 }
 fn access<T>(v: V, f: impl FnOnce(&mut Obj) -> T) -> T {
@@ -65,6 +109,9 @@ fn set(a: V, k: &str, v: V) -> V {
     a
 }
 fn get(a: V, k: &str) -> V {
+    if a < H || a == NONE {
+        return NONE;
+    }
     access(a, |o| {
         if let Obj::M(m) = o {
             *m.get(k).unwrap_or(&NONE)
@@ -94,6 +141,7 @@ fn equal(a: V, b: V) -> bool {
             match (&st.objs[(a - H) as usize], &st.objs[(b - H) as usize]) {
                 (Obj::S(x), Obj::S(y)) if x == y => (),
                 (Obj::B(x), Obj::B(y)) if x == y => (),
+                (Obj::Int(x), Obj::Int(y)) if x == y => (),
                 (Obj::F(x), Obj::F(y)) if x == y => (),
                 (Obj::L(x), Obj::L(y)) if x.len() == y.len() => {
                     if seen.insert((a, b)) {
@@ -121,6 +169,7 @@ fn text(a: V) -> String {
     access(a, |o| match o {
         Obj::S(s) => s.clone(),
         Obj::F(n) => n.to_string(),
+        Obj::Int(n) => n.to_string(),
         _ => format!("{o:?}"),
     })
 }
@@ -128,6 +177,7 @@ fn bytes(a: V) -> Vec<u8> {
     access(a, |o| match o {
         Obj::S(s) => s.as_bytes().to_vec(),
         Obj::B(b) => b.clone(),
+        Obj::L(v) => v.iter().map(|n| *n as u8).collect(),
         _ => panic!("bytes"),
     })
 }
@@ -137,7 +187,7 @@ fn len(a: V) -> V {
         Obj::B(b) => b.len(),
         Obj::L(l) => l.len(),
         Obj::M(m) => m.len(),
-        Obj::Cell(_) | Obj::F(_) => panic!("float length"),
+        _ => panic!("length of non-collection"),
     }) as V
 }
 fn push(a: V, b: V) {
@@ -169,6 +219,7 @@ fn norm(p: &str) -> String {
     }
     path.to_string_lossy().into_owned()
 }
+#[cfg(unix)]
 fn attrs(path: &str) -> io::Result<V> {
     let p = CString::new(path)?;
     let mut names = vec![0u8; 65536];
@@ -226,16 +277,242 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
     let u = || text(b);
     let yes = |x: bool| x as V;
     Ok(match op {
+        _ if op.starts_with("std.simd.")
+            || op.starts_with("lane.")
+            || matches!(
+                op,
+                "swizzle"
+                    | "bitmask"
+                    | "to_array"
+                    | "std.bytes.load_u64_le"
+                    | "std.bytes.load_u32_le"
+                    | "std.bytes.load_u16_le"
+            ) =>
+        {
+            lanes::apply(op, a, b, c)?
+        }
+        "cap" => access(a, |o| match o {
+            Obj::B(v) => v.capacity(),
+            Obj::L(v) => v.capacity(),
+            Obj::S(s) => s.capacity(),
+            _ => 0,
+        }) as V,
+        "copy_within" => {
+            let span = access(c, |o| if let Obj::L(v) = o { v.clone() } else { vec![] });
+            let (src, n) = (span[0] as usize, span[1] as usize);
+            let size = len(a) as usize;
+            if src > size || b as usize > size || n > size - src || n > size - b as usize {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            access(a, |o| match o {
+                Obj::B(v) => v.copy_within(src..src + n, b as usize),
+                Obj::L(v) => v.copy_within(src..src + n, b as usize),
+                _ => (),
+            });
+            a
+        }
         "pop" => access(a, |o| match o {
             Obj::L(v) => v.pop().unwrap_or(NONE),
             Obj::B(v) => v.pop().map(V::from).unwrap_or(NONE),
             _ => NONE,
         }),
+        #[cfg(unix)]
+        _ if op.starts_with("http.") => http::invoke(op, a, b)?,
+        "tls.TrustStore.system" => 1,
+        "tls.TrustStore.new" => 0,
+        "std.enc.hex_digit_lower" => *b"0123456789abcdef"
+            .get(a as usize)
+            .ok_or(io::ErrorKind::InvalidInput)? as V,
+        "std.sys.Time.now" => set(
+            obj(),
+            "ns",
+            int(std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_nanos() as i128),
+        ),
+        #[cfg(unix)]
+        _ if op.starts_with("tls.") => codec::tls(op, a)?,
+        #[cfg(unix)]
+        "std.time.parse_rfc3339"
+        | "std.time.format_rfc3339"
+        | "std.enc.base64_decode"
+        | "std.url.encode_component"
+        | "std.url.decode_segment" => codec::convert(op, a, b, c)?,
+        "std.num.parse_u64_radix" => {
+            let radix = bits(b);
+            if !(2..=36).contains(&radix) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            int(
+                u64::from_str_radix(&t(), radix as u32).map_err(|_| io::ErrorKind::InvalidInput)?
+                    as i128,
+            )
+        }
+        "append_copy" => {
+            let items = access(b, |o| o.clone());
+            access(a, |out| match (out, items) {
+                (Obj::B(dst), Obj::B(src)) => dst.extend(src),
+                (Obj::L(dst), Obj::L(src)) => dst.extend(src),
+                (Obj::L(dst), Obj::B(src)) => dst.extend(src.into_iter().map(V::from)),
+                (Obj::B(dst), Obj::L(src)) => dst.extend(src.into_iter().map(|n| n as u8)),
+                _ => (),
+            });
+            a
+        }
+        "layer_enter" => with(|s| {
+            let base = s.bindings.len();
+            s.bindings.push(s.layers.clone());
+            base as V
+        }),
+        "layer_leave" => {
+            with(|s| s.restore_bindings(a as usize));
+            0
+        }
+        "capture_routes" => {
+            // A provider forwarding a call must see the dependencies that
+            // were active when it was introduced, including across fork.
+            let prefix = format!("{}@", t());
+            with(|s| {
+                let routes = s
+                    .layers
+                    .range("route.".to_string()..)
+                    .take_while(|(k, _)| k.starts_with("route."))
+                    .map(|(k, v)| (format!("{prefix}{k}"), *v))
+                    .collect::<Vec<_>>();
+                s.layers.retain(|k, _| !k.starts_with(&prefix));
+                s.layers.extend(routes);
+            });
+            0
+        }
+        "route_get" => {
+            let key = t();
+            let outer = if b == NONE {
+                None
+            } else {
+                Some(format!("{}@{key}", u()))
+            };
+            with(|s| {
+                outer
+                    .as_ref()
+                    .and_then(|k| s.layers.get(k))
+                    .or_else(|| s.layers.get(&key))
+                    .copied()
+                    .unwrap_or(0)
+            })
+        }
+        "route_set" => {
+            let key = t();
+            with(|s| s.layers.insert(key, b).unwrap_or(0))
+        }
+        "env_id" => with(|s| s.layers.get("@environment").copied().unwrap_or(0)),
+        "bind_env" => with(|s| s.layers.insert("@environment".into(), a).unwrap_or(0)),
+        "layer_set" => {
+            let key = t();
+            with(|s| s.layers.insert(key, b));
+            0
+        }
+        "layer_get" => {
+            let key = t();
+            with(|s| s.layers.get(&key).copied()).ok_or(io::ErrorKind::NotFound)?
+        }
+        "upper" => string(t().to_ascii_uppercase()),
+        "is_infinite" | "std.f64.is_infinite" => yes(number(a).is_infinite()),
+        "is_nan" | "std.f64.is_nan" => yes(number(a).is_nan()),
+        "trailing_zeros" => (bits(a).trailing_zeros() as V).min(b),
+        "leading_zeros" => (bits(a).leading_zeros() as V).saturating_sub(64 - b),
+        "count_ones" => bits(a).count_ones() as V,
+        "push_u64_le" => {
+            let value = bits(b).to_le_bytes();
+            access(a, |o| {
+                if let Obj::B(v) = o {
+                    v.extend(value)
+                }
+            });
+            a
+        }
+        "std.sys.Fs.temp_seed" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_nanos();
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static STAMP: AtomicU64 = AtomicU64::new(0);
+            let mut last = STAMP.load(Ordering::Relaxed);
+            let stamp = loop {
+                let next = (now as u64).max(last.saturating_add(1));
+                match STAMP.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    Ok(_) => break next,
+                    Err(actual) => last = actual,
+                }
+            };
+            list(vec![std::process::id() as V, int(stamp as i128)])
+        }
+        "std.os.temp_name" => {
+            let stamp = access(c, |o| if let Obj::L(v) = o { v.clone() } else { vec![] });
+            string(format!(
+                "{}/.{}.{}-{}",
+                t(),
+                u(),
+                bits(stamp[0]),
+                bits(stamp[1])
+            ))
+        }
+        "std.hot.box_new_shared" => with(|s| {
+            s.next_box += 1;
+            s.boxes.insert(s.next_box, a);
+            s.next_box
+        }),
+        "std.hot.try_box_take" => with(|s| {
+            s.boxes
+                .get_mut(&a)
+                .map(|v| std::mem::replace(v, NONE))
+                .unwrap_or(NONE)
+        }),
+        "std.hot.try_box_put" => with(|s| match s.boxes.get_mut(&a) {
+            Some(slot) if *slot == NONE => {
+                *slot = b;
+                NONE
+            }
+            _ => b,
+        }),
+        "std.hot.try_box_into_inner" | "std.hot.box_drop" => {
+            with(|s| s.boxes.remove(&a).unwrap_or(NONE))
+        }
         "std.text.join" => {
             let items = access(a, |o| if let Obj::L(v) = o { v.clone() } else { vec![] });
             string(items.into_iter().map(text).collect::<Vec<_>>().join(&u()))
         }
 
+        "variant_field" => {
+            let value = get(a, &b.to_string());
+            if value == NONE && b == 0 && a >= H && a != NONE {
+                access(a, |o| {
+                    if let Obj::M(m) = o {
+                        if m.len() == 2 && m.contains_key("@tag") {
+                            m.iter()
+                                .find(|(k, _)| *k != "@tag")
+                                .map_or(NONE, |(_, v)| *v)
+                        } else {
+                            NONE
+                        }
+                    } else {
+                        NONE
+                    }
+                })
+            } else {
+                value
+            }
+        }
+        "variant_is" => {
+            let tag = if a == NONE || a < H || matches_type_string(a) {
+                a
+            } else {
+                get(a, "@tag")
+            };
+            yes(text(tag).rsplit('.').next() == Some(&u()))
+        }
         "variant" => {
             if a < H || a == NONE || matches_type_string(a) {
                 a
@@ -262,21 +539,94 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             } else {
                 u()
             };
-            access(a, |o| {
-                if let Obj::B(buf) = o {
-                    buf.extend(val.as_bytes())
-                }
+            access(a, |o| match o {
+                Obj::B(buf) => buf.extend(val.as_bytes()),
+                Obj::S(s) => s.push_str(&val),
+                _ => (),
             });
             0
         }
-        "std.f64.from_bits" => new(Obj::F(f64::from_bits(a))),
+        "std.f64.from_bits" => new(Obj::F(f64::from_bits(bits(a)))),
         "format_float" => {
             let val = serde_json::to_vec(&number(b))?;
             let n = val.len() as V;
             access(a, |o| *o = Obj::B(val));
             n
         }
-        "to_i64" => a,
+        "to_i64" => int(integer(a).map_or_else(|| number(a) as i64, |x| x as i64) as i128),
+        "to_i32" => int(integer(a).map_or_else(|| number(a) as i32, |x| x as i32) as i128),
+        "to_u16" => integer(a).map_or_else(|| number(a) as u16, |x| x as u16) as V,
+        "unwrap" if a == NONE => raise(set(obj(), "message", string("empty option"))),
+        "some" if a == NONE => set(obj(), "@some", NONE),
+        "some" => a,
+        "unwrap" | "option_inner" => {
+            if a >= H
+                && a != NONE
+                && access(a, |o| matches!(o,Obj::M(m) if m.contains_key("@some")))
+            {
+                get(a, "@some")
+            } else {
+                a
+            }
+        }
+        "std.json.skip_value" => {
+            let src = t();
+            let input = src.get(b as usize..).ok_or(io::ErrorKind::InvalidInput)?;
+            let mut parser =
+                serde_json::Deserializer::from_str(input).into_iter::<serde_json::Value>();
+            match parser.next() {
+                Some(Ok(_)) => b + parser.byte_offset() as V,
+                _ => raise(set(obj(), "at", b)),
+            }
+        }
+        "std.num.parse_u64" | "std.text.parse_u64" => {
+            t().parse::<u64>().map(|n| int(n as i128)).unwrap_or(NONE)
+        }
+        "drop_front" => {
+            if b > len(a) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            access(a, |o| match o {
+                Obj::L(v) => {
+                    v.drain(..b as usize);
+                    Ok(())
+                }
+                Obj::B(v) => {
+                    v.drain(..b as usize);
+                    Ok(())
+                }
+                _ => Err(io::ErrorKind::InvalidInput),
+            })?;
+            0
+        }
+        "truncate" => {
+            access(a, |o| match o {
+                Obj::S(s) => s.truncate(b as usize),
+                Obj::L(l) => l.truncate(b as usize),
+                Obj::B(v) => v.truncate(b as usize),
+                _ => panic!("truncate"),
+            });
+            0
+        }
+        "ceil" => new(Obj::F(number(a).ceil())),
+        "asin" => new(Obj::F(number(a).asin())),
+        "acos" => new(Obj::F(number(a).acos())),
+        "round" | "std.f64.round" => new(Obj::F(number(a).round())),
+        "fract" => new(Obj::F(number(a).fract())),
+        "std.f64.atan" | "atan" => new(Obj::F(number(a).atan())),
+        "to_bits64" => int(number(a).to_bits() as i128),
+        "std.u64.saturating_sub" => int(bits(a).saturating_sub(bits(b)) as i128),
+        "std.u64.wrapping_add" => int(bits(a).wrapping_add(bits(b)) as i128),
+        "wrapping_add" | "wrapping_mul" | "wrapping_sub" => {
+            let value = match op {
+                "wrapping_add" => bits(a).wrapping_add(bits(b)),
+                "wrapping_sub" => bits(a).wrapping_sub(bits(b)),
+                _ => bits(a).wrapping_mul(bits(b)),
+            };
+            int((value & (u64::MAX >> (64 - c))) as i128)
+        }
+        "uint" => int(a as i128),
+        "raw" => bits(a),
 
         "read_record" | "write_record" => wire::convert(a, b, op == "read_record")?,
         "std.sys.temp_dir" => string(env::temp_dir().to_string_lossy()),
@@ -301,6 +651,14 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "lookup" => {
             if a == NONE || a < H {
                 NONE
+            } else if access(a, |o| matches!(o, Obj::B(_))) {
+                access(a, |o| {
+                    if let Obj::B(v) = o {
+                        v.get(b as usize).copied().map(V::from).unwrap_or(NONE)
+                    } else {
+                        NONE
+                    }
+                })
             } else if access(a, |o| matches!(o, Obj::L(_))) {
                 access(a, |o| {
                     if let Obj::L(v) = o {
@@ -352,12 +710,50 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                 .map(|(i, _)| i)
                 .unwrap_or(bs.len()) as V
         }
+        "std.num.parse_f64_bytes" => match std::str::from_utf8(&bytes(a))
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            Some(f) => new(Obj::F(f)),
+            None => raise(set(obj(), "@tag", string("std.Malformed"))),
+        },
         "std.num.parse_f64" => t().parse::<f64>().map(|v| new(Obj::F(v))).unwrap_or(NONE),
         "is_str" => yes(a >= H && a != NONE && matches_type_string(a)),
         "std.json.object" => obj(),
+        "finish" if a >= H && a != NONE => {
+            let hash = access(a, |o| {
+                if let Obj::Sha512(h) = o {
+                    Some(h.finalize_reset().to_vec())
+                } else {
+                    None
+                }
+            });
+            hash.map_or(a, |v| new(Obj::B(v)))
+        }
         "finish" => a,
-        "std.text.lower" => string(t().to_lowercase()),
+        "std.text.push_u64" | "std.text.push_f64_shortest" => {
+            let digits = if op == "std.text.push_u64" {
+                bits(b).to_string()
+            } else {
+                let value = number(b);
+                if value.is_finite() {
+                    serde_json::to_string(&value)?
+                } else {
+                    value.to_string()
+                }
+            };
+            access(a, |o| match o {
+                Obj::S(s) => {
+                    s.push_str(&digits);
+                    Ok::<_, io::Error>(())
+                }
+                _ => Err(io::ErrorKind::InvalidInput.into()),
+            })?;
+            0
+        }
+        "std.text.lower" | "lower" => string(t().to_lowercase()),
         "std.text.repeat" => string(t().repeat(b as usize)),
+        #[cfg(unix)]
         "std.sys.Stdio.is_tty" => yes(unsafe { libc::isatty(a as i32) == 1 }),
         "splitn" => list(t().splitn(c as usize, &u()).map(string).collect()),
 
@@ -369,7 +765,7 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                 panic!("mut argument")
             }
         }),
-        "update" => {
+        "update" if access(a, |o| matches!(o, Obj::Cell(_))) => {
             access(a, |o| *o = Obj::Cell(b));
             0
         }
@@ -381,21 +777,160 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "float" => new(Obj::F(f64::from_bits(a))),
         "to_f64" => new(Obj::F(number(a))),
         "to_f32" => new(Obj::F(number(a) as f32 as f64)),
-        "to_u64" => number(a) as u64,
-        "to_u32" => number(a) as u32 as V,
-        "to_u8" => number(a) as u8 as V,
-        "neg" => new(Obj::F(-number(a))),
+        "to_u64" => int(integer(a).map_or_else(|| number(a) as u64, |x| x as u64) as i128),
+        "to_u32" => integer(a).map_or_else(|| number(a) as u32, |x| x as u32) as V,
+        "to_u8" => integer(a).map_or_else(|| number(a) as u8, |x| x as u8) as V,
+        "neg" => integer(a).map_or_else(|| new(Obj::F(-number(a))), |i| int(-i)),
         "log2" => new(Obj::F(number(a).log2())),
-        "abs" => new(Obj::F(number(a).abs())),
+        "abs" => integer(a).map_or_else(|| new(Obj::F(number(a).abs())), |x| int(x.abs())),
         "std.f64.hypot" => new(Obj::F(number(a).hypot(number(b)))),
-        "std.f64.atan2" => new(Obj::F(number(a).atan2(number(b)))),
-        "std.f64.pow" => new(Obj::F(number(a).powf(number(b)))),
+        "atan2" | "std.f64.atan2" => new(Obj::F(number(a).atan2(number(b)))),
+        "pow" | "std.f64.pow" => new(Obj::F(number(a).powf(number(b)))),
         "std.f64.exp2" => new(Obj::F(number(a).exp2())),
         "std.f64.trunc" => new(Obj::F(number(a).trunc())),
-        "max" if a < H && b < H => a.max(b),
-        "min" if a < H && b < H => a.min(b),
+        "max" | "min" if integer(a).is_some() && integer(b).is_some() => {
+            if (integer(a) > integer(b)) == (op == "max") {
+                a
+            } else {
+                b
+            }
+        }
         "max" | "std.f64.max" | "std.f32.max" => new(Obj::F(number(a).max(number(b)))),
         "min" | "std.f64.min" | "std.f32.min" => new(Obj::F(number(a).min(number(b)))),
+        "trunc" => new(Obj::F(number(a).trunc())),
+        "std.bytes.store_u32_le_slice"
+        | "std.bytes.store_u16_le_slice"
+        | "std.bytes.store_u64_le_slice"
+        | "std.bytes.store_u64_le"
+        | "std.bytes.store_u32_le"
+        | "std.bytes.store_u16_le" => {
+            let value = bits(c).to_le_bytes();
+            let start = usize::try_from(b).map_err(|_| io::ErrorKind::InvalidInput)?;
+            let n = if op.contains("u32") {
+                4
+            } else if op.contains("u16") {
+                2
+            } else {
+                8
+            };
+            access(a, |o| match o {
+                Obj::B(v) => v
+                    .get_mut(start..)?
+                    .get_mut(..n)
+                    .map(|p| p.copy_from_slice(&value[..n])),
+                Obj::L(v) => v
+                    .get_mut(start..)?
+                    .get_mut(..n)
+                    .map(|p| p.copy_from_slice(&value.map(V::from)[..n])),
+                _ => None,
+            })
+            .ok_or(io::ErrorKind::InvalidInput)?;
+            0
+        }
+        "clear_lowest" => int((bits(a) & bits(a).wrapping_sub(1)) as i128),
+        "swap_bytes" => int((bits(a).swap_bytes() >> (64 - b)) as i128),
+        "std.text.Char" => a,
+        "std.text.lower_char" | "std.text.upper_char" | "std.text.from_scalar" => {
+            let ch = char::from_u32(a as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
+            match op {
+                "std.text.lower_char" => ch.to_lowercase().next().unwrap_or(ch) as V,
+                "std.text.upper_char" => ch.to_uppercase().next().unwrap_or(ch) as V,
+                _ => string(ch.to_string()),
+            }
+        }
+        "std.text.scalar_len" => match a {
+            0..=127 => 1,
+            194..=223 => 2,
+            224..=239 => 3,
+            240..=244 => 4,
+            _ => 1,
+        },
+        "scalar_at" => t()
+            .get(b as usize..)
+            .and_then(|s| s.chars().next())
+            .ok_or(io::ErrorKind::InvalidInput)? as V,
+        "std.text.is_ascii_alpha" => yes((a as u8).is_ascii_alphabetic()),
+
+        "std.num.digit_value" => (a as u8 as char).to_digit(36).unwrap_or(255) as V,
+        "std.text.i64_len" => t().len() as V,
+        "push_u64_pad_start" => {
+            let (width, pad) = access(c, |o| {
+                if let Obj::L(v) = o {
+                    Some((v[0], v[1]))
+                } else {
+                    None
+                }
+            })
+            .ok_or(io::ErrorKind::InvalidInput)?;
+            let mut s = bits(b).to_string();
+            let pad = char::from_u32(pad as u32).ok_or(io::ErrorKind::InvalidInput)?;
+            if width > s.len() as V {
+                s = pad.to_string().repeat(width as usize - s.len()) + &s;
+            }
+            push(a, string(s));
+            0
+        }
+        "push_u16_le" => {
+            for byte in (bits(b) as u16).to_le_bytes() {
+                push(a, byte as V);
+            }
+            0
+        }
+        "tan" => new(Obj::F(number(a).tan())),
+        "ln" => new(Obj::F(number(a).ln())),
+        "log10" => new(Obj::F(number(a).log10())),
+        "cbrt" => new(Obj::F(number(a).cbrt())),
+        "std.text.upper" => string(t().to_uppercase()),
+        "std.text.trim" => string(t().trim()),
+        "std.f64.fract" => new(Obj::F(number(a).fract())),
+        "is_valid_utf8" | "std.bytes.is_valid_utf8" => yes(std::str::from_utf8(&bytes(a)).is_ok()),
+        "std.crypto.sha384" => new(Obj::B(sha2::Sha384::digest(bytes(a)).to_vec())),
+        "std.crypto.sha512" => new(Obj::B(sha2::Sha512::digest(bytes(a)).to_vec())),
+        #[cfg(unix)]
+        "std.hash.crc32" => crc32fast::hash(&bytes(a)) as V,
+        "reverse" => {
+            access(a, |o| match o {
+                Obj::L(v) => v.reverse(),
+                Obj::B(v) => v.reverse(),
+                _ => (),
+            });
+            0
+        }
+        "swap" => {
+            if b >= len(a) || c >= len(a) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            access(a, |o| match o {
+                Obj::L(v) => v.swap(b as usize, c as usize),
+                Obj::B(v) => v.swap(b as usize, c as usize),
+                _ => (),
+            });
+            0
+        }
+        "push_scalar" => {
+            let ch = char::from_u32(b as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
+            for &byte in ch.encode_utf8(&mut [0; 4]).as_bytes() {
+                push(a, byte as V);
+            }
+            ch.len_utf8() as V
+        }
+        "push_u32_le" => {
+            for byte in (bits(b) as u32).to_le_bytes() {
+                push(a, byte as V);
+            }
+            0
+        }
+        "is_ok" | "is_err" => yes(text(get(a, "@tag")) == if op == "is_ok" { "Ok" } else { "Err" }),
+        "std.text.with_capacity" => string(String::with_capacity(a as usize)),
+        "std.text.decode_char" => {
+            let s = t();
+            let ch = s
+                .get(b as usize..)
+                .and_then(|v| v.chars().next())
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            set(set(obj(), "c", ch as V), "len", ch.len_utf8() as V)
+        }
+        "std.text.show" => string(t()),
         "floor" | "std.f64.floor" => new(Obj::F(number(a).floor())),
         "std.f64.ceil" => new(Obj::F(number(a).ceil())),
         "std.f32.sqrt" | "std.f64.sqrt" => new(Obj::F(number(a).sqrt())),
@@ -403,29 +938,12 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "is_finite" | "std.f64.is_finite" => yes(number(a).is_finite()),
         "std.f32.sin" | "std.f64.sin" => new(Obj::F(number(a).sin())),
         "std.f64.exp" => new(Obj::F(number(a).exp())),
-        "+" | "-" | "*" | "/" | "<" | ">" | "<=" | ">=" => {
-            let (l, r) = (number(a), number(b));
-            match op {
-                "<" => yes(l < r),
-                ">" => yes(l > r),
-                "<=" => yes(l <= r),
-                ">=" => yes(l >= r),
-                _ if a < H && b < H => match op {
-                    "+" => a + b,
-                    "-" => a - b,
-                    "*" => a * b,
-                    _ => a / b,
-                },
-                _ => new(Obj::F(match op {
-                    "+" => l + r,
-                    "-" => l - r,
-                    "*" => l * r,
-                    _ => l / r,
-                })),
-            }
-        }
+        "+" | "-" | "*" | "/" | "%" | "<" | ">" | "<=" | ">=" => numeric::arithmetic(op, a, b)?,
         "bounds" => list(vec![a, b]),
-        "std.text.find_byte_in" => {
+        "std.text.find_byte_in"
+        | "std.bytes.find"
+        | "std.bytes.find_byte2"
+        | "std.bytes.find_byte3" => {
             let (lo, hi) = access(b, |o| {
                 if let Obj::L(v) = o {
                     (v[0] as usize, v[1] as usize)
@@ -434,28 +952,29 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                 }
             });
             let data = bytes(a);
-            data[lo..hi]
-                .iter()
-                .position(|x| *x == c as u8)
-                .map(|i| i + lo)
-                .unwrap_or(hi) as V
+            let haystack = data.get(lo..hi).ok_or(io::ErrorKind::InvalidInput)?;
+            let pos = if op == "std.bytes.find" {
+                let needle = bytes(c);
+                if needle.is_empty() {
+                    Some(0)
+                } else {
+                    haystack.windows(needle.len()).position(|v| v == needle)
+                }
+            } else {
+                if op.starts_with("std.bytes.find_byte") {
+                    let options = bytes(c);
+                    haystack.iter().position(|x| options.contains(x))
+                } else {
+                    haystack.iter().position(|x| *x == c as u8)
+                }
+            };
+            pos.map(|i| i + lo).unwrap_or(hi) as V
         }
 
-        "enter" => {
-            with(|s| s.frames.push(vec![]));
-            0
-        }
-        "leave" => {
-            for id in with(|s| s.frames.pop().unwrap()) {
-                with(|s| s.files.remove(&id));
-                if let Some(p) = with(|s| s.temps.remove(&id)) {
-                    let _ = fs::remove_dir_all(p);
-                }
+        "restore_error" => {
+            if a != 0 {
+                with(|s| s.error = a);
             }
-            0
-        }
-        "defer" => {
-            with(|s| s.frames.last_mut().unwrap().push(a));
             0
         }
         "error" => with(|s| s.error),
@@ -469,9 +988,86 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "obj" | "Map.new" | "Set.new" => obj(),
         "list" => list(vec![]),
         "std.bytes.Bytes.with_capacity" => new(Obj::B(vec![])),
-        "bytes" | "Vec.filled" => new(Obj::B(vec![0; a as usize])),
+        "bytes" | "std.bytes.Bytes.zeroed" => new(Obj::B(vec![0; a as usize])),
+        "Vec.filled" => new(Obj::B(vec![b as u8; a as usize])),
+        "filled" => list(vec![b; a as usize]),
+        "std.bytes.is_ascii" => yes(bytes(a).is_ascii()),
+        "std.text.lines" => list(t().lines().map(string).collect()),
+        "trim_end" => string(t().trim_end()),
+        "is_empty" => yes(len(a) == 0),
+        #[cfg(unix)]
+        "into_vec" if access(a, |o| matches!(o, Obj::Mailbox(_))) => tasks::communicate(op, a, b)?,
+        #[cfg(unix)]
+        "std.sync.Channel.unbounded"
+        | "std.sync.WaitFlag.new"
+        | "close"
+        | "notify_all"
+        | "wait_timeout"
+        | "sink"
+        | "release"
+        | "send"
+        | "recv"
+        | "try_recv" => tasks::communicate(op, a, b)?,
+        "into_vec" => a,
+        "to_vec" | "std.slice.to_vec" => new(access(a, |o| o.clone())),
+        "std.text.from_utf8_slice" | "std.bytes.to_str_view" | "to_str" => {
+            string(String::from_utf8(bytes(a)).map_err(|_| io::ErrorKind::InvalidData)?)
+        }
+        "find" | "find_from" => {
+            let start = if op == "find" { 0 } else { c as usize };
+            t().get(start..)
+                .and_then(|s| s.find(&u()))
+                .map(|i| (start + i) as V)
+                .ok_or(io::ErrorKind::NotFound)?
+        }
+        "slice_u8_mut" if b == 0 && c == len(a) => a,
+        "slice_u8_mut" => return Err(io::ErrorKind::Unsupported.into()),
+        "reserve" => {
+            access(a, |o| match o {
+                Obj::B(v) => v.reserve(b as usize),
+                Obj::L(v) => v.reserve(b as usize),
+                Obj::S(v) => v.reserve(b as usize),
+                _ => (),
+            });
+            a
+        }
+        "resize" => {
+            access(a, |o| match o {
+                Obj::B(v) => v.resize(b as usize, c as u8),
+                Obj::L(v) => v.resize(b as usize, c),
+                _ => (),
+            });
+            a
+        }
+        "remove" => {
+            let key = u();
+            access(a, |o| match o {
+                Obj::L(v) if (b as usize) < v.len() => v.remove(b as usize),
+                Obj::B(v) if (b as usize) < v.len() => v.remove(b as usize) as V,
+                Obj::M(m) => m.remove(&key).unwrap_or(NONE),
+                _ => NONE,
+            })
+        }
+        #[cfg(unix)]
+        "std.sys.Random.bytes" => {
+            let mut buf = vec![0; bits(a) as usize];
+            fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+            new(Obj::B(buf))
+        }
+        "get"
+            if u() == "items"
+                && a >= H
+                && a != NONE
+                && access(a, |o| matches!(o, Obj::B(_) | Obj::L(_))) =>
+        {
+            a
+        }
         "get" => get(a, &u()),
-        "set" => set(a, &u(), c),
+        "set" if b < H => call("assign", a, b, c)?,
+        "std.json.format_pretty" => string(serde_json::to_string_pretty(&serde_json::from_str::<
+            serde_json::Value,
+        >(&t())?)?),
+        "add" | "set" => set(a, &u(), c),
         "range" => list((a..b).collect()),
         "index" | "byte" => access(a, |o| match o {
             Obj::L(l) => l[b as usize],
@@ -494,10 +1090,39 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                         .ok_or(io::ErrorKind::InvalidInput)?,
                 )
             } else {
-                new(Obj::B(bytes(a)[b as usize..c as usize].to_vec()))
+                let range = b as usize..c as usize;
+                let part = access(a, |o| match o {
+                    Obj::B(v) => v.get(range).map(|s| Obj::B(s.to_vec())),
+                    Obj::L(v) => v.get(range).map(|s| Obj::L(s.to_vec())),
+                    _ => None,
+                })
+                .ok_or(io::ErrorKind::InvalidInput)?;
+                new(part)
             }
         }
-        "clone" => new(access(a, |o| o.clone())),
+        "clone" => graph::duplicate(a),
+        #[cfg(unix)]
+        "join_ok" | "std.tasks.Task.join" => tasks::join(a, op == "join_ok")?,
+        #[cfg(unix)]
+        "scope_mark" => tasks::mark(),
+        #[cfg(unix)]
+        "scope_drain" => {
+            tasks::drain(a);
+            0
+        }
+        "std.sys.Stdio.read_in" => {
+            let mut buf = [0; 8192];
+            let n = io::stdin().read(&mut buf)?;
+            access(a, |o| {
+                if let Obj::B(v) = o {
+                    v.extend(&buf[..n]);
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::InvalidInput)
+                }
+            })?;
+            n as V
+        }
         "length" => {
             if access(a, |o| matches!(o, Obj::M(_))) {
                 get(a, "len")
@@ -507,6 +1132,34 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         }
         "is_none" => yes(a == NONE),
         "is_some" => yes(a != NONE),
+        #[cfg(unix)]
+        "elapsed_ns" | "elapsed_ms" => {
+            call("std.sys.Clock.now", NONE, NONE, NONE)?.saturating_sub(a)
+                / if op == "elapsed_ms" { 1_000_000 } else { 1 }
+        }
+        #[cfg(unix)]
+        "std.time.Timer.start" | "std.sys.Clock.now" => {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            ts.tv_sec as V * 1_000_000_000 + ts.tv_nsec as V
+        }
+        "std.crypto.Wipe.wipe_in_place" | "std.mem.volatile_zero" | "zeroize" => {
+            access(a, |o| match o {
+                Obj::B(buf) => buf
+                    .iter_mut()
+                    .for_each(|v| unsafe { std::ptr::write_volatile(v, 0) }),
+                Obj::L(buf) => buf
+                    .iter_mut()
+                    .for_each(|v| unsafe { std::ptr::write_volatile(v, 0) }),
+                _ => panic!("expected a byte vector"),
+            });
+            0
+        }
         "std.time.wall_ns" => std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -526,7 +1179,7 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             });
             a
         }
-        "sort" => {
+        "sort" | "sort_u64" => {
             let mut l = access(a, |o| {
                 if let Obj::L(x) = o {
                     std::mem::take(x)
@@ -534,12 +1187,22 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                     panic!()
                 }
             });
-            l.sort_by_key(|v| text(*v));
+            if op == "sort_u64" {
+                l.sort_by_key(|v| bits(*v));
+            } else {
+                l.sort_by_key(|v| text(*v));
+            }
             access(a, |o| *o = Obj::L(l));
             a
         }
         "clear" => {
-            access(a, |o| *o = Obj::B(vec![]));
+            access(a, |o| match o {
+                Obj::L(v) => v.clear(),
+                Obj::B(v) => v.clear(),
+                Obj::S(v) => v.clear(),
+                Obj::M(v) => v.clear(),
+                _ => (),
+            });
             a
         }
         "insert" if access(a, |o| matches!(o, Obj::L(_))) => access(a, |o| {
@@ -560,8 +1223,24 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             set(a, &k, if c == NONE { 1 } else { c });
             yes(fresh)
         }
+        "index_of_str_opt" | "put" => {
+            let key = u();
+            if op == "put" {
+                set(a, &key, c);
+            }
+            access(a, |o| {
+                if let Obj::M(m) = o {
+                    m.keys().position(|k| k == &key).map_or(NONE, |i| i as V)
+                } else {
+                    NONE
+                }
+            })
+        }
         "get_view" | "get_cloned" => get(a, &u()),
-        "contains" => {
+        "singleton" => list(vec![a]),
+        "slice_mut" if b == 0 && c == len(a) => a,
+        "slice_mut" => return Err(io::ErrorKind::Unsupported.into()),
+        "std.text.contains" | "contains" => {
             let s = u();
             let (mut found, l) = access(a, |o| match o {
                 Obj::M(m) => (m.contains_key(&s), vec![]),
@@ -575,7 +1254,9 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "starts_with" => yes(t().starts_with(&u())),
         "ends_with" => yes(t().ends_with(&u())),
         "std.text.split" | "split" => list(t().split(&u()).map(string).collect()),
-        "split_whitespace" => list(t().split_whitespace().map(string).collect()),
+        "std.text.split_whitespace" | "split_whitespace" => {
+            list(t().split_whitespace().map(string).collect())
+        }
         "trim" => string(t().trim()),
         "split_once" => t()
             .split_once(&u())
@@ -584,8 +1265,8 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "concat" => string(t() + &u()),
         "eq" => yes(equal(a, b)),
         "std.bytes.eq" => yes(bytes(a) == bytes(b)),
-        "std.text.parse_u64" => t().parse::<u64>().ok().filter(|v| *v < H).unwrap_or(NONE),
         "std.text.strip_prefix" => t().strip_prefix(&u()).map(string).unwrap_or(NONE),
+        "std.utf16.utf8_to_utf16" => list(t().encode_utf16().map(V::from).collect()),
         "std.text.to_bytes" => new(Obj::B(bytes(a))),
         "std.text.decimal_len" => t().len() as V,
         "std.text.ascii_lower_str" => string(t().to_ascii_lowercase()),
@@ -593,7 +1274,50 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.text.is_ascii_digit" => yes((a as u8).is_ascii_digit()),
         "std.text.is_ascii_alnum" => yes((a as u8).is_ascii_alphanumeric()),
         "std.crypto.sha256" => new(Obj::B(Sha256::digest(bytes(a)).to_vec())),
-        "std.enc.hex_32" => string(
+        "std.crypto.Sha512.new" => new(Obj::Sha512(Box::default())),
+        "update" => {
+            let value = bytes(b);
+            access(a, |o| {
+                if let Obj::Sha512(h) = o {
+                    h.update(&value);
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::InvalidInput)
+                }
+            })?;
+            0
+        }
+        "std.text.from_hex" | "std.enc.hex_decode" => {
+            let raw = bytes(a);
+            let mut out = Vec::new();
+            if !raw.len().is_multiple_of(2) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            for p in raw.as_chunks::<2>().0 {
+                let digit = |x: u8| (x as char).to_digit(16).ok_or(io::ErrorKind::InvalidInput);
+                out.push((digit(p[0])? * 16 + digit(p[1])?) as u8);
+            }
+            if op == "std.text.from_hex" {
+                new(Obj::B(out))
+            } else {
+                if out.len() as V > len(b) {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                for (i, v) in out.iter().enumerate() {
+                    call("assign", b, i as V, *v as V)?;
+                }
+                out.len() as V
+            }
+        }
+        #[cfg(unix)]
+        "std.crypto.ed25519_verify_bytes" => {
+            use ring::signature::{UnparsedPublicKey, ED25519};
+            let valid = UnparsedPublicKey::new(&ED25519, bytes(a))
+                .verify(&bytes(b), &bytes(c))
+                .is_ok();
+            string(if valid { "Valid" } else { "Invalid" })
+        }
+        "std.enc.hex_str" | "std.enc.hex_32" => string(
             bytes(a)
                 .iter()
                 .map(|v| format!("{v:02x}"))
@@ -602,6 +1326,9 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.json.encode" if a < H => string(a.to_string()),
         "std.json.encode" if a == NONE => string("null"),
         "std.json.encode" if access(a, |o| matches!(o, Obj::F(_))) => string(t()),
+        "std.json.encode" if access(a, |o| matches!(o, Obj::M(_))) => {
+            string(wire::to_json(a, 0)?.to_string())
+        }
         "std.json.encode" => {
             let l = access(a, |o| {
                 if let Obj::L(x) = o {
@@ -619,6 +1346,11 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.json.decode" => serde_json::from_str::<Vec<String>>(&t())
             .map(|l| list(l.into_iter().map(string).collect()))
             .unwrap_or(NONE),
+        "std.os.target_os" => yes(cfg!(target_os = "macos")),
+        "std.sys.Process.self_path" => string(env::current_exe()?.to_string_lossy()),
+        "std.os.macos" => yes(cfg!(target_os = "macos")),
+        "std.ffi.CNfds.from_u64" => a,
+        "message" => string(io::Error::from_raw_os_error(get(a, "code") as i32).to_string()),
         "std.os.linux" => yes(cfg!(target_os = "linux")),
         "std.Vec.new" | "Vec.new" => list(vec![]),
         "Vec.with_capacity" => list(Vec::with_capacity(a.min(16384) as usize)),
@@ -626,7 +1358,18 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.bytes.Bytes.new" => new(Obj::B(vec![])),
         "std.text.from_utf8_lossy" => string(String::from_utf8_lossy(&bytes(a))),
         "push_byte" => {
-            push(a, b);
+            if matches_type_string(a) {
+                if b > 127 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                access(a, |o| {
+                    if let Obj::S(s) = o {
+                        s.push(b as u8 as char)
+                    }
+                });
+            } else {
+                push(a, b);
+            }
             a
         }
         "std.os.args" => list(env::args().skip(1).map(string).collect()),
@@ -641,6 +1384,15 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         }
         "std.sys.Env.var" => env::var(t()).map(string).unwrap_or(NONE),
         "std.sys.home_dir" => env::var("HOME").map(string).unwrap_or(NONE),
+        "std.path.host_flavor" => 0,
+        "std.path.is_sep_in" => (b == 47) as V,
+        "std.path.parent_in" | "std.path.file_name_in" => {
+            let res = call(op.trim_end_matches("_in"), b, NONE, NONE)?;
+            if res == NONE || text(res).is_empty() {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            res
+        }
         "std.path.normalize" => string(norm(&t())),
         "std.path.join" => string(Path::new(&t()).join(u()).to_string_lossy()),
         "std.path.parent" => Path::new(&t())
@@ -662,16 +1414,36 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             p.extend(rest.into_iter().rev());
             string(p.to_string_lossy())
         }
-        "std.sys.Fs.stat" => {
+        #[cfg(unix)]
+        "std.sys.Fs.stat" | "std.os.lstat" => {
             let s = fs::symlink_metadata(t())?;
             let id = obj();
+            set(
+                id,
+                "modified",
+                set(
+                    obj(),
+                    "ns",
+                    int(s.mtime() as i128 * 1_000_000_000 + s.mtime_nsec() as i128),
+                ),
+            );
             for (k, v) in [
                 ("dev", s.dev()),
                 ("inode", s.ino()),
                 ("mode", s.mode() as V),
+                ("uid", s.uid() as V),
+                ("gid", s.gid() as V),
+                (
+                    "ctime",
+                    set(
+                        set(obj(), "sec", int(s.ctime() as i128)),
+                        "nsec",
+                        int(s.ctime_nsec() as i128),
+                    ),
+                ),
                 ("len", s.len()),
             ] {
-                set(id, k, v);
+                set(id, k, if k == "ctime" { v } else { int(v as i128) });
             }
             set(
                 id,
@@ -687,14 +1459,96 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                 }),
             )
         }
+        "std.sys.stat_ino" => get(a, "inode"),
+        "std.sys.stat_size" => get(a, "len"),
+        _ if op.starts_with("std.sys.stat_") => get(a, op.trim_start_matches("std.sys.stat_")),
+        #[cfg(unix)]
+        "tar.Options.raw" => string("raw"),
+        #[cfg(unix)]
+        "tar.Reader.with_options" if t() == "raw" => archive::reader(),
+        #[cfg(unix)]
+        "tar_next" | "tar_push" | "tar_skip_data" | "tar_offset" => {
+            archive::invoke(op.strip_prefix("tar_").unwrap(), a, b).unwrap_or(NONE)
+        }
+        #[cfg(unix)]
+        "std.compress.gzip.decompress" => archive::decompress(&bytes(a), bits(b))
+            .map(|v| new(Obj::B(v)))
+            .unwrap_or(NONE),
+        #[cfg(unix)]
+        _ if op.starts_with("std.compress.gzip.") => {
+            archive::gzip(&op["std.compress.gzip.".len()..], a, b, c)?
+        }
+        #[cfg(unix)]
+        "std.hash.crc32_from" => {
+            let mut h = crc32fast::Hasher::new_with_initial(a as u32);
+            h.update(&bytes(b));
+            h.finalize() as V
+        }
+        "borrow" => a,
+        #[cfg(unix)]
+        "raw_fd" => {
+            use std::os::fd::AsRawFd;
+            with(|s| s.files.get(&a).map(|f| f.as_raw_fd() as V)).ok_or(io::ErrorKind::NotFound)?
+        }
+        #[cfg(unix)]
+        "std.os.fchmod" => {
+            use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+            with(|s| {
+                s.files
+                    .values()
+                    .find(|f| f.as_raw_fd() == a as i32)
+                    .ok_or(io::ErrorKind::NotFound)?
+                    .set_permissions(fs::Permissions::from_mode(b as u32))
+            })?;
+            0
+        }
+        #[cfg(unix)]
+        op if op.starts_with("std.sys.Net.") || op == "std.sys.Dns.resolve" => {
+            net::invoke(op, a, b, c)?
+        }
+        "std.sys.Process.pid" => std::process::id() as V,
+        "std.time.millis" => int(bits(a) as i128 * 1_000_000),
+        "std.sys.Sleep.sleep" | "std.time.sleep" => {
+            std::thread::sleep(std::time::Duration::from_nanos(bits(a)));
+            0
+        }
+        #[cfg(unix)]
+        "std.os.EAGAIN" => libc::EAGAIN as V,
+        "std.sys.Fs.sync" => {
+            with(|s| s.files.get(&a).ok_or(io::ErrorKind::NotFound)?.sync_all())?;
+            0
+        }
+        "std.sys.Fs.lock" if u() == "ExclusiveNonBlocking" => {
+            with(|s| {
+                s.files
+                    .get(&a)
+                    .ok_or(io::ErrorKind::NotFound)?
+                    .try_lock()
+                    .map_err(io::Error::from)
+            })?;
+            0
+        }
         "std.sys.Fs.list" => {
             let mut v = vec![];
             for e in fs::read_dir(t())? {
-                v.push(set(obj(), "name", string(e?.file_name().to_string_lossy())))
+                let e = e?;
+                let ty = e.file_type()?;
+                let kind = if ty.is_dir() {
+                    "Dir"
+                } else if ty.is_file() {
+                    "File"
+                } else if ty.is_symlink() {
+                    "Symlink"
+                } else {
+                    "Other"
+                };
+                let entry = set(obj(), "name", string(e.file_name().to_string_lossy()));
+                v.push(set(entry, "kind", string(kind)))
             }
             list(v)
         }
         "std.sys.Fs.read_link" => string(fs::read_link(t())?.to_string_lossy()),
+        #[cfg(unix)]
         "attributes" => attrs(&t())?,
         "std.sys.Fs.read" => new(Obj::B(fs::read(t())?)),
         "std.sys.Fs.read_text" => string(fs::read_to_string(t())?),
@@ -703,38 +1557,60 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             fs::create_dir_all(t())?;
             0
         }
-        "unix.utimensat" | "unix.symlink" | "unix.chmod" => unix::invoke(op, a)?,
+        #[cfg(unix)]
+        "std.sys.SIG_SETMASK" => libc::SIG_SETMASK as V,
+        #[cfg(unix)]
+        "std.sys.SIG_BLOCK" => libc::SIG_BLOCK as V,
+        #[cfg(unix)]
+        "std.sys.BATCH_GUARD_BITS" => unix::guard_bits(),
+        #[cfg(unix)]
+        "std.sys.ProcSys.sigmask" | "std.sys.ProcSys.sigpending" => unix::signals(op, a, b, c)?,
+        #[cfg(unix)]
+        "unix.arc4random" | "unix.utimensat" | "unix.symlink" | "unix.chmod" | "unix.lchown"
+        | "unix.link" => unix::invoke(op, a)?,
+        #[cfg(unix)]
         "std.os.AT_FDCWD" => libc::AT_FDCWD as u32 as V,
+        #[cfg(unix)]
         "std.os.AT_SYMLINK_NOFOLLOW" => libc::AT_SYMLINK_NOFOLLOW as V,
         "std.ffi.CStr.from_str" => {
             CString::new(t()).map_err(|_| io::ErrorKind::InvalidInput)?;
             a
         }
-        "std.sys.io" => set(set(obj(), "kind", a), "path", b),
+        "std.sys.io" | "std.sys.io_of" => set(set(obj(), "kind", a), "path", b),
         "std.sys.Fs.create_dir" => {
             fs::create_dir(t())?;
             0
         }
-        "std.sys.Fs.create_dir_mode" => {
+        #[cfg(unix)]
+        "std.sys.Fs.create_dir_mode" | "std.os.mkdir" => {
             use std::os::unix::fs::DirBuilderExt;
             fs::DirBuilder::new().mode(b as u32).create(t())?;
             0
         }
-        "std.sys.Fs.copy_file" => {
+        #[cfg(unix)]
+        "std.sys.Fs.copy_file" | "std.sys.Fs.copy_file_with" => {
             use std::os::unix::fs::OpenOptionsExt;
             let mut src = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(t())?;
-            let mut dst = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(u())?;
-            io::copy(&mut src, &mut dst)?
+            unix::publish(&u(), false, |dst| io::copy(&mut src, dst))?
+        }
+        "std.sys.Fs.remove_tree" => {
+            fs::remove_dir_all(t())?;
+            0
+        }
+        "std.sys.write_text" => {
+            fs::write(t(), u())?;
+            0
         }
         "std.sys.Fs.remove" => {
-            fs::remove_file(t())?;
+            let path = t();
+            if fs::symlink_metadata(&path)?.is_dir() {
+                fs::remove_dir(path)?
+            } else {
+                fs::remove_file(path)?
+            }
             0
         }
         "std.sys.Fs.rename" => {
@@ -742,18 +1618,107 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             0
         }
         "std.sys.Fs.write" => {
-            let path = t();
-            let tmp = Path::new(&path).with_extension(format!("new-{}", std::process::id()));
-            fs::File::create_new(&tmp)?.write_all(&bytes(b))?;
-            fs::rename(tmp, path)?;
+            #[cfg(unix)]
+            unix::publish(&t(), true, |file| file.write_all(&bytes(b)))?;
+            #[cfg(not(unix))]
+            fs::write(t(), bytes(b))?;
             0
         }
         "std.os.temp_dir" => {
-            let p = format!("{}/{}-{}", t(), u(), std::process::id());
-            fs::create_dir(&p)?;
-            let id = string(p.clone());
-            with(|s| s.temps.insert(id, p));
+            let prefix = u();
+            if !matches!(
+                Path::new(&prefix).components().next(),
+                Some(Component::Normal(_))
+            ) || prefix.contains('/')
+            {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = builder;
+                builder.mode(0o700);
+                builder
+            };
+            let mut attempt = 0;
+            loop {
+                let p = format!("{}/{}-{}-{attempt}", t(), prefix, std::process::id());
+                match builder.create(&p) {
+                    Ok(()) => break string(p),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 4096 => {
+                        attempt += 1
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        #[cfg(unix)]
+        "std.os.O_WRONLY" => libc::O_WRONLY as V,
+        #[cfg(unix)]
+        "std.os.O_CREAT" => libc::O_CREAT as V,
+        #[cfg(unix)]
+        "std.os.O_EXCL" => libc::O_EXCL as V,
+        #[cfg(unix)]
+        "std.os.open" if b == (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) as V => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(c as u32)
+                .open(t())?;
+            let id = obj();
+            with(|s| s.files.insert(id, file));
             id
+        }
+        #[cfg(unix)]
+        "std.sys.Fs.read_at" => {
+            use std::os::unix::fs::FileExt;
+            let [start, count] = process::array(b)?
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            let mut data = [0; 65536];
+            let mut total = 0;
+            while total < count {
+                let n = (count - total).min(data.len() as V) as usize;
+                let offset = start
+                    .checked_add(total)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                let got = with(|s| {
+                    s.files
+                        .get(&a)
+                        .ok_or(io::ErrorKind::NotFound)?
+                        .read_at(&mut data[..n], offset)
+                })?;
+                if got == 0 {
+                    break;
+                }
+                codec::append(c, &data[..got])?;
+                total += got as V;
+            }
+            total
+        }
+        #[cfg(unix)]
+        "std.sys.which"
+        | "std.sys.Signal.number"
+        | "std.sys.Signals.open"
+        | "std.sys.Signals.close"
+        | "std.sys.Signals.try_recv"
+        | "std.sys.spawn_stdin"
+        | "std.sys.PipeChild.pid"
+        | "std.sys.PipeChild.close"
+        | "std.sys.Process.kill" => process::supervise(op, a, b)?,
+        "std.sys.Process.exit" => std::process::exit(a as u8 as i32),
+        #[cfg(unix)]
+        "std.sys.command" => process::command(a),
+        #[cfg(unix)]
+        "std.sys.arg" => {
+            push(get(a, "args"), b);
+            0
+        }
+        #[cfg(unix)]
+        "std.sys.Process.run" | "std.sys.Process.run_status" => {
+            process::run(a, op.ends_with(".run"))?
         }
         "std.sys.Fs.open" => {
             let file = if u() == "Read" {
@@ -765,11 +1730,11 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             with(|s| s.files.insert(id, file));
             id
         }
-        "std.sys.Fs.close" => {
+        "std.sys.Fs.close" | "std.os.close_quiet" | "std.sys.close_quiet" => {
             with(|s| s.files.remove(&a));
             0
         }
-        "std.sys.Fs.write_all" => {
+        "std.sys.Fs.write_all" | "std.os.write_all" => {
             let data = bytes(b);
             with(|s| s.files.get_mut(&a).unwrap().write_all(&data))?;
             0
@@ -781,10 +1746,40 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             access(b, |o| *o = Obj::B(v));
             n as V
         }
+        #[cfg(unix)]
+        _ if op.starts_with("std.sys.Poll.")
+            || matches!(
+                op,
+                "std.os.Libc.read"
+                    | "std.os.Libc.write"
+                    | "std.os.fcntl_nonblocking"
+                    | "std.os.O_CLOEXEC"
+                    | "std.os.O_RDONLY"
+                    | "std.os.EINTR"
+                    | "std.os.ENOSYS"
+                    | "std.sys.WNOHANG"
+                    | "std.sys.READABLE"
+                    | "std.sys.WRITABLE"
+                    | "std.sys.close_on_exec"
+                    | "std.sys.close_raw"
+                    | "std.sys.inherited_env"
+                    | "std.sys.wait_exit"
+                    | "std.sys.interest"
+            ) =>
+        {
+            posix::invoke(op, a, b, c)?
+        }
+        #[cfg(unix)]
+        _ if op.starts_with("unix.") || op.starts_with("std.sys.ProcSys.") => {
+            process::invoke(op, a)?
+        }
         _ => panic!("unresolved runtime symbol {op}"),
     })
 }
 
+/// # Safety
+/// p points to a NUL-terminated opcode or a colon followed by a valid
+/// UTF-8 literal of exactly a bytes, as emitted by the compiler.
 #[no_mangle]
 pub unsafe extern "C" fn rt(p: *const i8, a: V, b: V, c: V) -> V {
     if *p == b':' as i8 {
@@ -794,20 +1789,48 @@ pub unsafe extern "C" fn rt(p: *const i8, a: V, b: V, c: V) -> V {
         );
     }
     let op = CStr::from_ptr(p.cast()).to_str().unwrap();
-    call(op, a, b, c)
-        .unwrap_or_else(|e| raise(set(set(obj(), "kind", string(e.to_string())), "path", a)))
+    call(op, a, b, c).unwrap_or_else(|e| {
+        use io::ErrorKind::*;
+        #[cfg(unix)]
+        let code = e.raw_os_error().unwrap_or(if e.kind() == WouldBlock {
+            libc::EAGAIN
+        } else {
+            0
+        });
+        #[cfg(not(unix))]
+        let code = e.raw_os_error().unwrap_or_default();
+        let kind = match e.kind() {
+            NotFound => string("NotFound"),
+            AlreadyExists => string("Exists"),
+            PermissionDenied => string("Denied"),
+            IsADirectory => string("IsDir"),
+            NotADirectory => string("NotDir"),
+            DirectoryNotEmpty => string("NotEmpty"),
+            BrokenPipe => string("BrokenPipe"),
+            InvalidInput => string("Invalid"),
+            TimedOut => string("TimedOut"),
+            _ => set(obj(), "code", code as V),
+        };
+        let err = set(set(obj(), "kind", kind), "path", a);
+        set(err, "message", string(e.to_string()));
+        if op.starts_with("std.os.")
+            || op.starts_with("std.sys.ProcSys.")
+            || op == "std.sys.close_on_exec"
+        {
+            set(err, "code", code as V);
+        }
+        raise(err)
+    })
 }
 
 fn number(n: V) -> f64 {
     if n < H {
         n as f64
     } else {
-        access(n, |o| {
-            if let Obj::F(x) = o {
-                *x
-            } else {
-                panic!("expected number")
-            }
+        access(n, |o| match o {
+            Obj::F(x) => *x,
+            Obj::Int(i) => *i as f64,
+            _ => panic!("expected number"),
         })
     }
 }
@@ -818,7 +1841,7 @@ pub extern "C" fn blood_exit(code: V) -> i32 {
     if e == 0 {
         return code as i32;
     }
-    for key in ["why", "message", "kind"] {
+    for key in ["why", "message", "text", "kind"] {
         let v = get(e, key);
         if v != NONE {
             eprintln!("{}", text(v));

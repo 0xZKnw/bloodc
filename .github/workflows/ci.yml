@@ -1,0 +1,84 @@
+name: BloodC
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.1
+      CARGO_FLAGS: --features=clang
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: anomalyco/casket
+          ref: 2dc1267975c26dcd78a2da62bdadfa6eb940063d
+          path: target/upstream-casket
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: anomalyco/thermite
+          ref: cdf23f6282a770307c2e441a2bddd00e19e9dbf6
+          path: target/upstream-thermite
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Install Rust and Wasm target
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+      - name: Check compiler and runtime
+        run: |
+          cargo fmt --check
+          cargo fmt --manifest-path rt/Cargo.toml --check
+          cargo clippy --locked --features clang --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path rt/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path rt/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          cargo test --locked --features clang
+          cargo test --locked --manifest-path rt/Cargo.toml
+      - name: Check native programs and Hex modules
+        run: make test corpus extensions wasm-test
+      - name: Check Thermite and PsychoScript
+        run: |
+          make thermite-test
+          python3 tests/upstream.py --allow-missing-rust --filter '^"' bpack thermite
+      - name: Run Casket suites on macOS
+        if: runner.os == 'macOS'
+        run: |
+          set -o pipefail
+          make casket-test CASKET_SUITES="validation integration lifetime race toolchain" 2>&1 | cat
+      - name: Check Casket inputs on Linux
+        if: runner.os == 'Linux'
+        run: make casket-test CASKET_SUITES=validation
+  thorn:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.1
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          brew install cmake openssl@3 xz zstd
+      - name: Check Thorn CLI and embedded consumer
+        run: make thorn-test
+      - name: Verify the registry toolchains with a fresh home
+        run: |
+          workspace=$(mktemp -d)
+          mkdir -p "$workspace/tmp"
+          env -i HOME="$workspace" THORN_HOME="$workspace/store" TMPDIR="$workspace/tmp" \
+            PATH=/usr/bin:/bin:/usr/sbin:/sbin bash target/thorn-build/thorn/tests/macos-tools.sh

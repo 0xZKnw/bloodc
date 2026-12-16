@@ -2,7 +2,7 @@
 // The source path and original token positions survive the indexing pass.
 use super::*;
 use std::path::PathBuf;
-type Tok = (String, usize);
+pub(super) type Tok = (String, usize);
 struct Unit {
     scope: String,
     path: PathBuf,
@@ -96,8 +96,25 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
                     tokens: part,
                 });
         }
+        if depth == 0 && k == "layer" {
+            i += index_layer(path, &scope, &tokens[i..], defs, p)?;
+            continue;
+        }
         if depth == 0 && k == "extern" && tokens[i + 1].0 == "service" {
             p.service(&tokens[i + 2..]);
+            if !scope.is_empty() {
+                let prefix = &tokens[i + 2].0;
+                for service in p
+                    .services
+                    .keys()
+                    .filter(|key| key.starts_with(&format!("{prefix}.")))
+                {
+                    p.prefixes.insert(scope.clone());
+                    p.prefixes.insert(format!("{scope}.{prefix}"));
+                    p.aliases
+                        .insert(format!("{scope}.{service}"), service.clone());
+                }
+            }
         }
         if depth == 0 && k == "enum" {
             let mut j = i + 1;
@@ -110,6 +127,23 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
             }
             if !name.is_empty() {
                 p.prefixes.insert(name.clone());
+                if !scope.is_empty() && !name.contains('.') {
+                    p.aliases.insert(format!("{scope}.{name}"), name.clone());
+                }
+                // Record variants with fields so a following if-body cannot
+                // be consumed as a constructor or destructuring pattern.
+                let mut level = 0;
+                for pair in tokens[j + 1..].windows(2) {
+                    match pair[0].0.as_str() {
+                        "{" => level += 1,
+                        "}" if level <= 1 => break,
+                        "}" => level -= 1,
+                        variant if level == 1 && pair[1].0 == "{" => {
+                            p.payloads.insert(format!("{name}.{variant}"));
+                        }
+                        _ => {}
+                    }
+                }
                 p.enums.insert(name);
             }
         }
@@ -150,7 +184,7 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
             if matches!(s, "{" | "(" | "[") {
                 if s == "{"
                     && nesting == 0
-                    && !matches!(tokens[i - 1].0.as_str(), "needs" | "fails")
+                    && !matches!(tokens[i - 1].0.as_str(), "needs" | "fails" | "from")
                 {
                     body = true
                 }
@@ -240,6 +274,21 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
             }
         }
     }
+    // A constant and a callable may share a spelling. Preserve both
+    // declarations and resolve a bare reference separately from a call.
+    let mut renamed = Vec::new();
+    for (key, units) in &mut defs {
+        if units.len() == 2 && units.iter().any(|u| u.tokens[0].0 == "fn") {
+            if let Some(i) = units.iter().position(|u| u.tokens[0].0 == "const") {
+                let mut unit = units.remove(i);
+                let name = format!(".const.{key}");
+                unit.tokens[1].0 = name.clone();
+                p.constant_names.insert(key.clone(), name.clone());
+                renamed.push((name, vec![unit]));
+            }
+        }
+    }
+    defs.extend(renamed);
     let mut qualified = vec![];
     for (key, units) in &defs {
         for u in units {
@@ -270,13 +319,104 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
             defs.entry(fq).or_default().push(u);
         }
     }
+    // Distinct files can each define a private helper in the same namespace.
+    let mut local = HashMap::new();
+    let mut split = vec![];
+    for (name, units) in &mut defs {
+        if units.len() < 2 || !name.contains('.') {
+            continue;
+        }
+        let mut paths = BTreeSet::new();
+        if !units
+            .iter()
+            .all(|u| u.tokens[0].0 == "fn" && paths.insert(u.path.clone()))
+        {
+            continue;
+        }
+        let short = name.rsplit('.').next().unwrap();
+        for (i, mut u) in units.drain(..).enumerate() {
+            let unique = format!("{name}.__file{i}");
+            local
+                .entry(u.path.clone())
+                .or_insert_with(HashMap::new)
+                .insert(short.to_owned(), unique.clone());
+            u.tokens[1].0 = unique.clone();
+            split.push((unique, vec![u]));
+        }
+    }
+    defs.extend(split);
+    for u in defs.values_mut().flatten() {
+        if let Some(mapping) = local.get(&u.path) {
+            for i in 2..u.tokens.len() - 1 {
+                if u.tokens[i - 1].0 != "." && u.tokens[i + 1].0 == "(" {
+                    if let Some(f) = mapping.get(&u.tokens[i].0) {
+                        u.tokens[i].0 = f.clone();
+                    }
+                }
+            }
+        }
+    }
     defs.retain(|_, u| !u.is_empty());
     for (k, u) in &defs {
+        if u.len() == 1 && u[0].tokens[0].0 == "fn" {
+            let ts = &u[0].tokens;
+            if k.contains('.') {
+                p.methods
+                    .insert(k.clone(), ts.get(3).is_some_and(|x| x.0 == "mut"));
+            }
+            if let Some(i) = ts.windows(2).position(|w| w[0].0 == ")" && w[1].0 == "->") {
+                if let Some(t) = ts.get(i + 2) {
+                    let mut ty = t.0.clone();
+                    let mut j = i + 3;
+                    while j + 1 < ts.len() && ts[j].0 == "." {
+                        ty.push('.');
+                        ty += &ts[j + 1].0;
+                        j += 2;
+                    }
+                    if ty == "Option" && ts.get(j).is_some_and(|t| t.0 == "<") {
+                        j += 1;
+                        ty.push('<');
+                        while j < ts.len() && ts[j].0 != ">" {
+                            ty += &ts[j].0;
+                            j += 1;
+                        }
+                        ty.push('>');
+                    }
+                    if let Some(full) = p.aliases.get(&format!("{}.{ty}", u[0].scope)) {
+                        ty = full.clone();
+                    }
+                    p.returns.insert(k.clone(), ty);
+                }
+            }
+        }
         if u.len() == 1 && u[0].tokens[0].0 == "struct" {
             p.records.insert(k.clone(), u[0].tokens.clone());
         }
     }
 
+    for (name, tags) in [
+        (
+            "http.FetchError",
+            &[
+                "NoAddress",
+                "Network",
+                "Timeout",
+                "TooManyRedirects",
+                "BadUrl",
+                "Short",
+                "Tls",
+            ][..],
+        ),
+        ("std.Result", &["Ok", "Err"][..]),
+        ("std.sync.SendError", &["Full", "Closed"][..]),
+        ("std.sys.Exit", &["Code", "Signal"][..]),
+        ("http.FetchBody", &["Text", "Bytes"][..]),
+    ] {
+        p.enums.insert(name.into());
+        for tag in tags {
+            p.payloads.insert(format!("{name}.{tag}"));
+        }
+    }
     if extra.is_none() {
         if let Some(entry) = entry.filter(|e| !e.ends_with(".blood")) {
             let resolved = p.aliases.get(&entry).unwrap_or(&entry);
@@ -323,7 +463,7 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
                 .get(key)
                 .and_then(|v| v.first())
                 .ok_or_else(|| format!("missing function {full}"))?;
-            let (ir, h) = shared::bridge(ext, key, &unit.tokens)?;
+            let (ir, h) = shared::bridge(ext, key, &unit.tokens, p.wasm)?;
             p.bridges += &ir;
             p.header += &h;
             pending.push(key.clone());
@@ -347,6 +487,11 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
         p.t = u.tokens;
         p.i = 0;
         let old = p.calls.len();
+        p.direct_env = p.layer_methods.contains(&k);
+        p.current_layer = k
+            .rsplit_once('.')
+            .filter(|_| p.direct_env)
+            .map(|(ns, _)| ns.to_owned());
         p.module().map_err(|e| {
             format!(
                 "{}:{} in {k}: {e} near {:?}",
@@ -360,4 +505,109 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
         }
     }
     Ok(())
+}
+
+fn index_layer(
+    path: &Path,
+    scope: &str,
+    tokens: &[Tok],
+    defs: &mut HashMap<String, Vec<Unit>>,
+    p: &mut P,
+) -> R<usize> {
+    let mut q = P {
+        t: tokens.to_owned(),
+        i: 1,
+        ..P::default()
+    };
+    let name = q.path_name()?;
+    let mut layer = layer::Layer::default();
+    if q.at(0) == "(" {
+        q.skip("(", ")")?;
+    }
+    if q.eat("=") {
+        q.need("{")?;
+        while !q.eat("}") {
+            layer.group.push(q.path_name()?);
+            q.eat(",");
+        }
+    } else {
+        q.need(":")?;
+        loop {
+            let service = q.path_name()?;
+            layer
+                .services
+                .push(if !service.contains('.') && !scope.is_empty() {
+                    format!("{scope}.{service}")
+                } else {
+                    service
+                });
+            if !q.eat(",") {
+                break;
+            }
+        }
+        if q.eat("needs") {
+            q.skip("{", "}")?;
+        }
+        q.need("{")?;
+        while q.eat("let") {
+            let variable = q.take()?;
+            q.need(":")?;
+            q.ty()?;
+            q.need("=")?;
+            let start = q.i;
+            while !matches!(q.at(0), "fn" | "let" | "}" | ";") {
+                match q.at(0) {
+                    "(" => q.skip("(", ")")?,
+                    "{" => q.skip("{", "}")?,
+                    "[" => q.skip("[", "]")?,
+                    _ => {
+                        q.take()?;
+                    }
+                }
+            }
+            let mut init = q.t[start..q.i].to_vec();
+            init.push(("".into(), 0));
+            layer.initializers.push((variable, init));
+            q.eat(";");
+        }
+        while !q.eat("}") {
+            let start = q.i;
+            q.need("fn")?;
+            let method = q.take()?;
+            let symbol = format!("{name}.{method}");
+            q.skip("(", ")")?;
+            if q.eat("->") {
+                q.ty()?;
+            }
+            while q.eat("needs") || q.eat("fails") || q.eat("from") {
+                q.skip("{", "}")?;
+            }
+            q.skip("{", "}")?;
+            let mut part = q.t[start..q.i].to_vec();
+            part[1].0 = symbol.clone();
+            part.push(("".into(), 0));
+            layer.methods.push(method);
+            if !layer.initializers.is_empty() {
+                p.layer_states.insert(
+                    symbol.clone(),
+                    layer
+                        .initializers
+                        .iter()
+                        .map(|(var, _)| (var.clone(), format!("{name}.{var}")))
+                        .collect(),
+                );
+            }
+            defs.entry(symbol).or_default().push(Unit {
+                scope: scope.to_owned(),
+                path: path.to_owned(),
+                tokens: part,
+            });
+            q.eat(";");
+        }
+    }
+    if !scope.is_empty() && !name.contains('.') {
+        p.aliases.insert(format!("{scope}.{name}"), name.clone());
+    }
+    p.layers.insert(name, layer);
+    Ok(q.i)
 }

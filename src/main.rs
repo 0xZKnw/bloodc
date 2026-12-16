@@ -64,14 +64,21 @@ struct P {
     body: String,
     n: usize,
     vars: BTreeSet<String>,
+    roots: HashMap<String, usize>,
     store: HashMap<String, (String, String, String)>,
     catch: String,
+    exit: String,
+    deferred: Vec<(String, String, bool)>,
     loops: Vec<(String, String)>,
+    recur_args: HashMap<String, Vec<String>>,
     constants: BTreeSet<String>,
+    constant_names: HashMap<String, String>,
     functions: HashMap<String, usize>,
     calls: Vec<(String, usize)>,
     prefixes: BTreeSet<String>,
     enums: BTreeSet<String>,
+    payloads: BTreeSet<String>,
+    imports: BTreeSet<String>,
     services: HashMap<String, (String, usize)>,
     exports: HashMap<String, String>,
     bridges: String,
@@ -79,9 +86,20 @@ struct P {
     test_filter: Option<String>,
     matches: Vec<String>,
     records: HashMap<String, Vec<(String, usize)>>,
+    layers: HashMap<String, layer::Layer>,
+    env_layers: Vec<String>,
+    routes: std::collections::BTreeMap<String, Vec<String>>,
+    route_calls: HashMap<String, usize>,
+    direct_env: bool,
+    current_layer: Option<String>,
+    layer_methods: BTreeSet<String>,
+    layer_states: HashMap<String, Vec<(String, String)>>,
     closures: Vec<String>,
     callbacks: BTreeSet<String>,
-    numeric: bool,
+    wasm: bool,
+    types: HashMap<String, String>,
+    returns: HashMap<String, String>,
+    methods: HashMap<String, bool>,
     mutable_args: Vec<String>,
     mut_signatures: HashMap<String, Vec<bool>>,
     mut_calls: Vec<(String, Vec<bool>, usize)>,
@@ -108,6 +126,24 @@ fn scan(src: &str) -> R<P> {
             s = &s[s.find('\n').unwrap_or(s.len())..];
             continue;
         }
+        if s.starts_with("c\"") {
+            s = &s[1..];
+            continue;
+        }
+        if s.starts_with("r#") && b.get(2).is_some_and(u8::is_ascii_alphabetic) {
+            s = &s[2..];
+            continue;
+        }
+        if s.starts_with("\"\"\"") {
+            let end = 3 + s[3..]
+                .find("\"\"\"")
+                .ok_or_else(|| format!("unterminated multiline string at line {l}"))?;
+            let body = &s[3..end];
+            t.push((serde_json::to_string(body).map_err(|e| e.to_string())?, l));
+            l += body.matches('\n').count();
+            s = &s[end + 3..];
+            continue;
+        }
         if matches!(b[0], 34 | 39) {
             n = quoted(b, 0, 0).ok_or_else(|| format!("quote line {l}"))?;
         } else if b[0].is_ascii_digit() {
@@ -120,7 +156,19 @@ fn scan(src: &str) -> R<P> {
                     n += 1
                 }
             }
-            while n < b.len() && b[n].is_ascii_alphanumeric() {
+            if matches!(b.get(n), Some(b'e' | b'E'))
+                && b.get(n + 1)
+                    .is_some_and(|d| d.is_ascii_digit() || matches!(d, b'+' | b'-'))
+            {
+                n += 1;
+                if matches!(b.get(n), Some(b'+' | b'-')) {
+                    n += 1;
+                }
+                while n < b.len() && b[n].is_ascii_digit() {
+                    n += 1;
+                }
+            }
+            while n < b.len() && (b[n].is_ascii_alphanumeric() || b[n] == b'_') {
                 n += 1
             }
         } else if b[0].is_ascii_alphanumeric() || b[0] == 95 {
@@ -128,8 +176,8 @@ fn scan(src: &str) -> R<P> {
                 n += 1
             }
         } else if [
-            "=>", "->", "..", "??", "&&", "||", "|=", "&=", "*=", "-=", "==", "!=", "<=", ">=",
-            "+=", "/=",
+            "=>", "->", "..", "??", "&&", "||", "^=", "|=", "&=", "*=", "-=", "==", "!=", "<=",
+            ">=", "+=", "/=",
         ]
         .iter()
         .any(|x| s.starts_with(x))
@@ -189,7 +237,24 @@ impl P {
         }
         Ok(())
     }
+    fn type_name(&self, offset: usize) -> String {
+        let mut name = self.at(offset).to_owned();
+        let mut i = offset + 1;
+        while self.at(i) == "." {
+            name.push('.');
+            name.push_str(self.at(i + 1));
+            i += 2;
+        }
+        if name == "Vec" && self.at(i) == "<" {
+            name = format!("Vec<{}>", self.type_name(i + 1));
+        }
+        name
+    }
     fn ty(&mut self) -> R<()> {
+        self.eat("view");
+        if self.at(0) == "(" {
+            return self.skip("(", ")");
+        }
         if self.at(0) == "[" {
             return self.skip("[", "]");
         }
@@ -221,9 +286,20 @@ impl P {
         self.body += s;
         self.body += "\n"
     }
+    fn root(&mut self, name: &str, v: &str) {
+        if self.wasm {
+            return;
+        }
+        let n = self.roots.len();
+        let i = *self.roots.entry(name.to_owned()).or_insert(n);
+        self.emit(&format!("call void @bc_root(i32 {i}, i64 {v})"));
+    }
     fn val(&mut self, s: &str) -> String {
         let v = format!("%{}", self.id());
         self.emit(&format!("{v} = {s}"));
+        if s.starts_with("call i64 ") || s.starts_with("load i64 ") {
+            self.root(&v, &v);
+        }
         v
     }
     fn label(&mut self, l: &str) {
@@ -237,11 +313,18 @@ impl P {
         self.emit(&format!("br i1 {b}, label %{y}, label %{n}"))
     }
     fn save(&mut self, k: &str, v: &str) {
+        if let Some(ty) = self.types.get(v).cloned() {
+            self.types.insert(k.into(), ty);
+        }
         self.vars.insert(k.into());
+        self.root(k, v);
         self.emit(&format!("store i64 {v}, ptr %slot_{k}"))
     }
     fn load(&mut self, k: &str) -> String {
         let v = self.val(&format!("load i64, ptr %slot_{k}"));
+        if let Some(ty) = self.types.get(k).cloned() {
+            self.types.insert(v.clone(), ty);
+        }
         self.store
             .insert(v.clone(), ("var".into(), k.into(), String::new()));
         v
@@ -258,10 +341,31 @@ impl P {
         );
         let mut args = ["-1"; 3];
         args[..a.len()].copy_from_slice(a);
-        self.val(&format!(
+        let result = self.val(&format!(
             "call i64 @rt(ptr @{g}, i64 {}, i64 {}, i64 {})",
             args[0], args[1], args[2]
-        ))
+        ));
+        if op == "index" {
+            if let Some(ty) = self
+                .types
+                .get(a[0])
+                .and_then(|ty| ty.strip_prefix("Vec<")?.strip_suffix('>'))
+                .map(str::to_owned)
+            {
+                let inferred = ty
+                    .strip_prefix("Option<")
+                    .and_then(|v| v.strip_suffix('>'))
+                    .unwrap_or(&ty);
+                self.types.insert(result.clone(), inferred.to_owned());
+            }
+        }
+        if op.starts_with("std.simd.") && !op.ends_with("to_array")
+            || op.starts_with("lane.")
+            || op == "swizzle"
+        {
+            self.types.insert(result.clone(), "simd".into());
+        }
+        result
     }
     fn lit(&mut self, s: &str) -> String {
         self.rt(&format!(":{s}"), &[&s.len().to_string()])
@@ -269,6 +373,31 @@ impl P {
     fn field(&mut self, x: &str, k: &str) -> String {
         let key = self.lit(k);
         let v = self.rt("get", &[x, &key]);
+        if let Some(fields) = self.types.get(x).and_then(|ty| self.records.get(ty)) {
+            if let Some(i) = fields.windows(2).position(|w| w[0].0 == k && w[1].0 == ":") {
+                let mut end = i + 3;
+                if fields.get(end).is_some_and(|t| t.0 == "<") {
+                    let mut depth = 1;
+                    end += 1;
+                    while depth > 0 && end < fields.len() {
+                        match fields[end].0.as_str() {
+                            "<" => depth += 1,
+                            ">" => depth -= 1,
+                            _ => {}
+                        }
+                        end += 1;
+                    }
+                } else {
+                    while fields.get(end).is_some_and(|t| t.0 == ".") {
+                        end += 2;
+                    }
+                }
+                if let Some(ty) = fields.get(i + 2..end) {
+                    self.types
+                        .insert(v.clone(), ty.iter().map(|t| t.0.as_str()).collect());
+                }
+            }
+        }
         self.store.insert(v.clone(), ("set".into(), x.into(), key));
         v
     }
@@ -317,7 +446,13 @@ impl P {
                     .unwrap_or(s.len());
                 let k = &s[..j];
                 s = &s[j..];
-                self.var(k)
+                if k.is_empty() {
+                    self.lit("$")
+                } else if self.vars.contains(k) || self.constants.contains(k) {
+                    self.var(k)
+                } else {
+                    return Err(format!("unknown interpolated variable {k}"));
+                }
             };
             x = self.rt("concat", &[&x, &v]);
         }
@@ -326,6 +461,7 @@ impl P {
     }
     fn var(&mut self, k: &str) -> String {
         if self.constants.contains(k) {
+            let k = self.constant_names.get(k).map_or(k, String::as_str);
             self.calls.push((k.into(), 0));
             self.val(&format!("call i64 @b_{k}()"))
         } else {
@@ -336,10 +472,13 @@ impl P {
     fn value_block(&mut self) -> R<String> {
         self.need("{")?;
         loop {
+            if self.eat("}") {
+                return Ok("0".into());
+            }
             if self.at(0) == "if" {
                 let mut j = 0;
                 let mut level = 0;
-                while self.at(j) != "" {
+                while !self.at(j).is_empty() {
                     match self.at(j) {
                         "{" => level += 1,
                         "}" => {
@@ -354,27 +493,124 @@ impl P {
                 }
                 if self.at(j + 1) != "else" {
                     self.stmt(false)?;
+                    self.eat(";");
                     continue;
                 }
             }
-            if self.at(0) == "return" || self.at(0) == "fail" {
+            if matches!(self.at(0), "return" | "fail" | "break" | "continue") {
                 self.stmt(false)?;
                 self.eat(";");
                 self.need("}")?;
                 return Ok("0".into());
             }
-            if self.at(0) == "let" {
+            let mut j = 1;
+            loop {
+                if self.at(j) == "." {
+                    j += 2;
+                } else if self.at(j) == "[" {
+                    let mut depth = 1;
+                    j += 1;
+                    while depth > 0 && !self.at(j).is_empty() {
+                        match self.at(j) {
+                            "[" => depth += 1,
+                            "]" => depth -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if matches!(self.at(0), "let" | "for" | "while" | "defer" | "assert")
+                || matches!(self.at(j), "=" | "+=" | "-=" | "*=" | "/=" | "&=" | "|=")
+            {
                 self.stmt(false)?;
                 self.eat(";");
                 continue;
             }
             let v = self.expr(0)?;
-            if self.eat(";") && self.at(0) != "}" {
+            if (self.eat(";") || self.t[self.i].1 > self.t[self.i - 1].1) && self.at(0) != "}" {
                 continue;
             }
             self.need("}")?;
             return Ok(v);
         }
+    }
+    fn user_call(&mut self, z: String, mut receiver: Option<(String, bool)>) -> R<String> {
+        let mut a = vec![];
+        let mut resets = vec![];
+        let mut modes = vec![];
+        let call_line = self.t[self.i - 1].1;
+        while receiver.is_some() || !self.eat(")") {
+            let implicit = receiver.is_some();
+            let (v, mutable) = if let Some(pair) = receiver.take() {
+                pair
+            } else {
+                let m = self.eat("mut");
+                (self.expr(0)?, m)
+            };
+            modes.push(mutable);
+            if mutable {
+                let cell = self.rt("ref", &[&v]);
+                if let Some(loc) = self.store.get(&v).cloned() {
+                    resets.push((cell.clone(), loc));
+                } else if !self.types.contains_key(&v) {
+                    return Err("mutable location".into());
+                }
+                a.push(cell)
+            } else {
+                a.push(v)
+            }
+            if !implicit && !self.eat(",") {
+                self.need(")")?;
+                break;
+            }
+        }
+        let callee = if let Some(routes) = self.routes.get(&z) {
+            for target in routes {
+                self.calls.push((target.clone(), a.len()));
+                self.mut_calls
+                    .push((target.clone(), modes.clone(), call_line));
+            }
+            self.route_calls.insert(z.clone(), a.len());
+            let key = self.lit(&z);
+            let context = self
+                .current_layer
+                .clone()
+                .map(|name| self.lit(&name))
+                .unwrap_or_else(|| "-1".into());
+            let id = self.rt("route_get", &[&key, &context]);
+            a.insert(0, id);
+            format!("dispatch_{z}")
+        } else {
+            self.calls.push((z.clone(), a.len()));
+            self.mut_calls.push((z.clone(), modes, call_line));
+            format!("b_{z}")
+        };
+        let result = self.val(&format!(
+            "call i64 @{callee}({})",
+            a.iter()
+                .map(|x| format!("i64 {x}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+        for (cell, (op, k, b)) in resets {
+            let val = self.rt("deref", &[&cell]);
+            if op == "var" {
+                self.save(&k, &val)
+            } else {
+                self.rt(&op, &[&k, &b, &val]);
+            }
+        }
+        if let Some(ty) = self.returns.get(&z) {
+            let inferred = ty
+                .strip_prefix("Option<")
+                .and_then(|v| v.strip_suffix('>'))
+                .unwrap_or(ty);
+            self.types.insert(result.clone(), inferred.to_owned());
+        }
+        Ok(result)
     }
     fn expr(&mut self, min: u8) -> R<String> {
         let mut z = self.take()?;
@@ -386,7 +622,16 @@ impl P {
             z += &self.take()?;
         }
         if !self.vars.contains(&z) {
+            if let Some(key) = self.aliases.get(&z) {
+                z = key.clone();
+            }
             let local = format!("{}.{z}", self.scope);
+            if self.at(0) == "." {
+                if let Some(target) = self.aliases.get(&format!("{local}.{}", self.at(1))) {
+                    z = target.clone();
+                    self.i += 2;
+                }
+            }
             if let Some(c) = self.aliases.get(&local) {
                 z = c.clone()
             } else if self.at(0) == "." {
@@ -407,6 +652,15 @@ impl P {
                 }
             }
         }
+        if z == "http" && self.at(0) == "." && matches!(self.at(1), "FetchError" | "FetchBody") {
+            self.i += 1;
+            z.push('.');
+            z += &self.take()?;
+        }
+        if self.enums.contains(&z) && self.eat(".") {
+            z.push('.');
+            z += &self.take()?;
+        }
         let mut x = match z.as_str() {
             _ if z
                 .rsplit_once('.')
@@ -414,14 +668,7 @@ impl P {
                 && self.at(0) != "(" =>
             {
                 let tag = self.lit(&z);
-                if self.at(0) == "{"
-                    && self
-                        .at(1)
-                        .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    && !matches!(self.at(1), "return" | "let" | "fail" | "break" | "continue")
-                    && matches!(self.at(2), ":" | "," | "}")
-                {
-                    self.i += 1;
+                if self.payloads.contains(&z) && self.eat("{") {
                     let o = self.rt("obj", &[]);
                     self.put(&o, "@tag", &tag);
                     while !self.eat("}") {
@@ -443,11 +690,47 @@ impl P {
                 let a = self.expr(9)?;
                 self.rt("neg", &[&a])
             }
-            _ if z.as_bytes()[0].is_ascii_digit() && z.contains('.') => {
-                let d = z.parse::<f64>().map_err(|_| "float")?;
+            _ if z.as_bytes()[0].is_ascii_digit()
+                && !z.starts_with("0x")
+                && (z.contains(['.', 'e', 'E']) || z.ends_with("f32") || z.ends_with("f64")) =>
+            {
+                let d = z
+                    .trim_end_matches("f64")
+                    .trim_end_matches("f32")
+                    .parse::<f64>()
+                    .map_err(|_| "float")?;
                 self.rt("float", &[&d.to_bits().to_string()])
             }
 
+            "{" => {
+                self.i -= 1;
+                self.value_block()?
+            }
+            "loop" if self.at(0) == "(" => self.recur_loop(true)?,
+            "loop" if self.at(0) == "{" => {
+                let top = self.id();
+                let end = self.id();
+                self.jump(&top);
+                self.label(&top);
+                self.loops.push((top, end.clone()));
+                self.block(false)?;
+                self.end_iter(end.clone());
+                if !self.vars.contains(&end) {
+                    return Err("loop needs a result".into());
+                }
+                self.load(&end)
+            }
+            "fork" if self.at(0) == "{" => {
+                if self.wasm {
+                    return Err("fork needs the native runtime".into());
+                }
+                let index = self.closures.len();
+                let env = self.captured_block(".input".into())?;
+                let name = &self.closures[index];
+                let value = self.val(&format!("call i64 @bc_spawn(ptr @b_{name}, i64 {env})"));
+                self.check();
+                value
+            }
             "|" => self.closure()?,
             _ if self.callbacks.contains(&z) && self.eat("(") => {
                 let env = self.load(&z);
@@ -457,37 +740,161 @@ impl P {
                 self.val(&format!("call i64 @apply(i64 {tag}, i64 {env}, i64 {arg})"))
             }
             _ if self.services.contains_key(&z) => self.service_call(&z)?,
-            "move" | "mut" | "try" => self.expr(10)?,
+            _ if z
+                .rsplit_once('.')
+                .is_some_and(|(tag, _)| self.enums.contains(tag))
+                && !self.methods.contains_key(&z)
+                && self.eat("(") =>
+            {
+                let args = self.args()?;
+                let tag = self.lit(&z);
+                let obj = self.rt("obj", &[]);
+                self.put(&obj, "@tag", &tag);
+                for (i, arg) in args.iter().enumerate() {
+                    self.put(&obj, &i.to_string(), arg);
+                }
+                obj
+            }
+            "try" if self.at(0) == "{" => {
+                let name = self.id();
+                self.try_block(false, Some(name.clone()))?;
+                self.load(&name)
+            }
+            "scope" if self.at(0) == "{" => {
+                let mark = self.rt("scope_mark", &[]);
+                let v = self.value_block()?;
+                self.rt("scope_drain", &[&mark]);
+                v
+            }
+            "provide" if self.at(0) == "{" => {
+                let saved = self.provide()?;
+                let result = self.value_block()?;
+                self.restore_env(saved);
+                result
+            }
+            "move" | "mut" => self.expr(10)?,
+            "try" => {
+                let v = self.expr(10)?;
+                let e = self.rt("catch", &[]);
+                let cond = self.val(&format!("icmp eq i64 {e}, 0"));
+                let value = self.val(&format!("select i1 {cond}, i64 {v}, i64 {e}"));
+                let obj = self.rt("obj", &[]);
+                let good = self.lit("Ok");
+                let bad = self.lit("Err");
+                let tag = self.val(&format!("select i1 {cond}, i64 {good}, i64 {bad}"));
+                self.put(&obj, "@tag", &tag);
+                self.put(&obj, "0", &value);
+                obj
+            }
+            "~" => {
+                let v = self.expr(10)?;
+                let a = self.rt("raw", &[&v]);
+                let b = self.val(&format!("xor i64 {a}, -1"));
+                self.rt("uint", &[&b])
+            }
             "!" => {
                 let v = self.expr(10)?;
                 self.cmp("eq", &v, "0")
             }
             "false" => "0".into(),
             "true" => "1".into(),
-            "(" if self.at(0) == "try" && self.at(1) != "{" => {
-                self.i += 1;
-                let v = self.expr(0)?;
-                self.need(")")?;
-                if self.at(0) == "is" && self.at(1) == "." && matches!(self.at(2), "Err" | "Ok") {
-                    let ok = self.at(2) == "Ok";
-                    self.i += 3;
-                    let err = self.rt("catch", &[]);
-                    self.cmp(if ok { "eq" } else { "ne" }, &err, "0")
-                } else {
-                    v
-                }
-            }
             "(" if self.eat(")") => "0".into(),
             "(" => {
-                let e = self.expr(0)?;
+                let mut e = self.expr(0)?;
+                if self.eat(",") {
+                    let tuple = self.rt("list", &[]);
+                    self.rt("push", &[&tuple, &e]);
+                    while self.at(0) != ")" {
+                        let item = self.expr(0)?;
+                        self.rt("push", &[&tuple, &item]);
+                        if !self.eat(",") {
+                            break;
+                        }
+                    }
+                    e = tuple;
+                }
                 self.need(")")?;
                 e
             }
-            "." => {
+            "http" if self.at(1) == "method_name" => {
+                self.i += 2;
+                self.need("(")?;
+                let arg = self.expr(0)?;
+                self.need(")")?;
+                self.rt("upper", &[&arg])
+            }
+            "http" if self.at(1) == "Method" => {
+                self.need(".")?;
+                self.need("Method")?;
+                self.need(".")?;
+                let method = self.take()?;
+                self.lit(&method)
+            }
+            "http" if matches!(self.at(1), "FetchRequest" | "FetchReply") => {
+                self.i += 2;
+                self.need("{")?;
+                let id = self.rt("obj", &[]);
+                while !self.eat("}") {
+                    let k = self.take()?;
+                    let v = if self.eat(":") {
+                        self.expr(0)?
+                    } else {
+                        self.var(&k)
+                    };
+                    self.put(&id, &k, &v);
+                    self.eat(",");
+                }
+                id
+            }
+            "Option" | "." => {
+                if z == "Option" {
+                    self.need(".")?;
+                }
                 let k = self.take()?;
                 match k.as_str() {
                     "None" => "-1".into(),
+                    "Some" if self.eat("{") => {
+                        self.need("value")?;
+                        let v = if self.eat(":") {
+                            self.expr(0)?
+                        } else {
+                            self.var("value")
+                        };
+                        self.eat(",");
+                        self.need("}")?;
+                        v
+                    }
                     "Some" => self.expr(10)?,
+                    _ if self.at(0) == "{"
+                        && (matches!(self.at(2), ":" | ",")
+                            || self.at(2) == "}" && self.vars.contains(self.at(1))) =>
+                    {
+                        self.i += 1;
+                        let o = self.rt("obj", &[]);
+                        let tag = self.lit(&k);
+                        self.put(&o, "@tag", &tag);
+                        while !self.eat("}") {
+                            let key = self.take()?;
+                            let v = if self.eat(":") {
+                                self.expr(0)?
+                            } else {
+                                self.var(&key)
+                            };
+                            self.put(&o, &key, &v);
+                            self.eat(",");
+                        }
+                        o
+                    }
+                    _ if self.eat("(") => {
+                        let args = self.args()?;
+                        let o = self.rt("obj", &[]);
+                        let tag = self.lit(&k);
+                        self.put(&o, "@tag", &tag);
+                        for (i, v) in args.iter().enumerate() {
+                            self.put(&o, &i.to_string(), v);
+                        }
+                        o
+                    }
                     "Less" | "Greater" | "Equal" => self.lit(&format!("Ordering.{k}")),
                     _ => self.lit(&k),
                 }
@@ -578,7 +985,20 @@ impl P {
                     let n = self.id();
                     self.branch(&c, &y, &n);
                     self.label(&y);
-                    let e = if self.eat("fail") {
+                    let e = if self.at(0) == "{" {
+                        self.value_block()?
+                    } else if matches!(self.at(0), "break" | "continue") {
+                        self.stmt(false)?;
+                        "0".into()
+                    } else if self.eat("return") {
+                        let v = if matches!(self.at(0), "," | "}") {
+                            "0".into()
+                        } else {
+                            self.expr(0)?
+                        };
+                        self.ret(&v);
+                        "0".into()
+                    } else if self.eat("fail") {
                         let v = self.expr(0)?;
                         self.abort(&v);
                         "0".into()
@@ -590,7 +1010,11 @@ impl P {
                     self.label(&n);
                     self.eat(",");
                 }
-                let message = self.lit("non-exhaustive match");
+                let message = self.lit(&format!(
+                    "non-exhaustive match in {} at line {}",
+                    self.scope,
+                    self.t[self.i - 1].1
+                ));
                 self.rt("fatal", &[&message]);
                 self.emit("unreachable");
                 self.label(&end);
@@ -611,21 +1035,104 @@ impl P {
                 }
                 ch.as_bytes()[0].to_string()
             }
-            _ if z.starts_with("0x") => u64::from_str_radix(z[2..].split('u').next().unwrap(), 16)
-                .map_err(|_| "hex")?
-                .to_string(),
-            _ if z.as_bytes()[0].is_ascii_digit() => z.split(['u', 'i']).next().unwrap().into(),
-            _ if matches!(z.as_str(), "std" | "Vec" | "Map" | "Set") => {
+            _ if z.as_bytes()[0].is_ascii_digit() => {
+                let digits = z.split(['u', 'i']).next().unwrap();
+                let n = if let Some(hex) = digits.strip_prefix("0x") {
+                    u64::from_str_radix(hex, 16)
+                } else {
+                    digits.parse::<u64>()
+                }
+                .map_err(|_| "integer literal")?;
+                if n > i64::MAX as u64 {
+                    self.rt("uint", &[&n.to_string()])
+                } else {
+                    n.to_string()
+                }
+            }
+            "c" if self.at(0).starts_with('"') => {
+                let t = self.take()?;
+                let s = self.quote(&t)?;
+                self.rt("std.ffi.CStr.from_str", &[&s])
+            }
+            "b" if self.at(0).starts_with('"') => {
+                let literal = self.take()?;
+                let text = self.lit(&decode_segment(&literal[1..literal.len() - 1])?);
+                self.rt("std.bytes.of_str", &[&text])
+            }
+            _ if matches!(
+                z.as_str(),
+                "std" | "Vec" | "Map" | "Set" | "tar" | "tls" | "http"
+            ) && !self.vars.contains(&z)
+                && self.at(0) != "{" =>
+            {
                 let mut k = z;
                 while self.eat(".") {
                     k += ".";
                     k += &self.take()?
                 }
+
+                if k == "Vec.filled" && self.at(0) == "(" {
+                    k = "filled".into();
+                }
+                if k == "std.sync.Channel.unbounded" {
+                    self.skip("<", ">")?;
+                }
+                if k == "std.sync.Shared.with_mutex" {
+                    return self.with_mutex();
+                }
+                if k == "std.sync.Shared.new_mutex" {
+                    self.skip("<", ">")?;
+                    k = "ref".into();
+                }
+                if (k == "std.tasks.Task.join" || k.starts_with("std.hot.")) && self.at(0) == "<" {
+                    self.skip("<", ">")?;
+                }
+                if k == "std.buf.new" && self.at(0) == "<" && self.at(1) == "u8" {
+                    self.skip("<", ">")?;
+                    k = "std.bytes.Bytes.new".into();
+                }
+                if k.starts_with("std.buf.") && self.at(0) == "<" {
+                    let bytes = self.at(1) == "u8";
+                    self.skip("<", ">")?;
+                    k = match k.as_str() {
+                        "std.buf.copy_within" => "copy_within",
+                        "std.buf.reserve" => "reserve",
+                        "std.buf.truncate" => "truncate",
+                        "std.buf.new" => "Vec.new",
+                        "std.buf.one" => "singleton",
+                        "std.buf.filled" if bytes => "Vec.filled",
+                        "std.buf.filled" => "filled",
+                        _ => return Err(format!("unsupported buffer operation {k}")),
+                    }
+                    .into();
+                }
+                if k.starts_with("std.Vec.")
+                    || k.starts_with("std.Map.")
+                    || k.starts_with("std.Set.")
+                {
+                    k = k[4..].to_owned();
+                }
                 if matches!(
                     k.as_str(),
-                    "Vec.with_capacity" | "Vec.new" | "Map.new" | "Set.new"
+                    "Vec.with_capacity"
+                        | "Vec.new"
+                        | "Map.new"
+                        | "Set.new"
+                        | "Vec.filled"
+                        | "std.slice.new"
                 ) && self.at(0) == "<"
                 {
+                    if matches!(k.as_str(), "Vec.with_capacity" | "Vec.new") && self.at(1) == "u8" {
+                        k = "std.bytes.Bytes.new".into();
+                    }
+                    if matches!(k.as_str(), "Vec.filled" | "std.slice.new") {
+                        k = if self.at(1) == "u8" {
+                            "Vec.filled"
+                        } else {
+                            "filled"
+                        }
+                        .into();
+                    }
                     self.skip("<", ">")?;
                 }
                 let mut schema = None;
@@ -658,44 +1165,308 @@ impl P {
                         .into();
                     }
                 }
-                if k == "std.json.Value.Null" {
+                if matches!(
+                    k.as_str(),
+                    "std.os.Timespec"
+                        | "std.sync.ChannelClosed"
+                        | "std.sys.Stream.File"
+                        | "std.sys.Token"
+                        | "std.sys.PollEvent"
+                        | "std.sys.PipePair"
+                        | "std.sys.SpawnStatus"
+                        | "std.compress.gzip.GzipOptions"
+                        | "std.sys.SigSet"
+                        | "std.sys.SpawnActions"
+                        | "std.sys.SpawnAttrs"
+                        | "std.sys.SpawnPid"
+                        | "std.os.Errno"
+                        | "std.sys.IoError"
+                        | "std.sys.CopyOptions"
+                        | "std.Malformed"
+                ) && self.eat("{")
+                {
+                    let id = self.rt("obj", &[]);
+                    while !self.eat("}") {
+                        let name = self.take()?;
+                        let value = if !self.eat(":") {
+                            self.var(&name)
+                        } else if name == "words"
+                            && self.at(0) == "["
+                            && self.at(1) == "0"
+                            && self.at(2) == ";"
+                        {
+                            self.i += 3;
+                            let n = self.expr(0)?;
+                            self.need("]")?;
+                            self.rt("repeat", &["0", &n])
+                        } else {
+                            self.expr(0)?
+                        };
+                        self.put(&id, &name, &value);
+                        self.eat(",");
+                    }
+                    id
+                } else if k == "std.Option.None" {
+                    if self.at(0) == "{" && self.at(1) == "}" {
+                        self.i += 2;
+                    }
                     "-1".into()
-                } else if k.starts_with("std.sys.IoKind.") {
+                } else if k == "std.Option.Some" && self.eat("{") {
+                    self.need("value")?;
+                    self.need(":")?;
+                    let v = self.expr(0)?;
+                    self.need("}")?;
+                    v
+                } else if let Some(name) = k.strip_prefix("std.Ordering.") {
+                    self.lit(&format!("Ordering.{name}"))
+                } else if matches!(
+                    k.as_str(),
+                    "std.f64.NAN" | "std.f64.INFINITY" | "std.f64.NEG_INFINITY"
+                ) {
+                    let value = match k.as_str() {
+                        "std.f64.NAN" => f64::NAN,
+                        "std.f64.INFINITY" => f64::INFINITY,
+                        _ => f64::NEG_INFINITY,
+                    };
+                    self.rt("float", &[&value.to_bits().to_string()])
+                } else if k == "std.f64.NAN.to_bits" {
+                    self.need("(")?;
+                    self.need(")")?;
+                    self.rt("uint", &[&f64::NAN.to_bits().to_string()])
+                } else if k == "std.i64.MAX" {
+                    i64::MAX.to_string()
+                } else if k == "std.i64.MIN" {
+                    let n = self.rt("uint", &["9223372036854775808"]);
+                    self.rt("neg", &[&n])
+                } else if k == "std.u64.MAX" {
+                    self.rt("uint", &[&u64::MAX.to_string()])
+                } else if k == "std.u32.MAX" {
+                    u32::MAX.to_string()
+                } else if k == "std.u32.MAX.to_u64" {
+                    self.need("(")?;
+                    self.need(")")?;
+                    u32::MAX.to_string()
+                } else if k == "std.i64.MAX.to_u64" {
+                    self.need("(")?;
+                    self.need(")")?;
+                    i64::MAX.to_string()
+                } else if k.starts_with("std.compress.gzip.GzipError.") {
                     self.lit(k.rsplit('.').next().unwrap())
-                } else if matches!(k.as_str(), "std.os.AT_SYMLINK_NOFOLLOW" | "std.os.AT_FDCWD") {
+                } else if k == "std.sys.COPY_CHUNK" {
+                    "65536".into()
+                } else if k == "std.os.ENOSYS.to_u32" {
+                    self.need("(")?;
+                    self.need(")")?;
+                    self.rt("std.os.ENOSYS", &[])
+                } else if matches!(
+                    k.as_str(),
+                    "std.sys.Signal.Int"
+                        | "std.sys.Signal.Term"
+                        | "std.sys.WhichMode.BinaryOnly"
+                        | "std.sys.Stream.Capture"
+                        | "std.sys.Exit.Unknown"
+                ) {
+                    self.lit(&k)
+                } else if matches!(
+                    k.as_str(),
+                    "std.os.EAGAIN"
+                        | "std.os.EINTR"
+                        | "std.os.O_RDONLY"
+                        | "std.os.O_CLOEXEC"
+                        | "std.sys.WNOHANG"
+                        | "std.sys.READABLE"
+                        | "std.sys.WRITABLE"
+                ) {
                     self.rt(&k, &[])
-                } else if k.starts_with("std.sys.FileKind.") {
-                    self.lit(&k[17..])
-                } else if k == "std.f64.PI" {
-                    self.rt("float", &[&std::f64::consts::PI.to_bits().to_string()])
+                } else if k == "std.json.Value.Str" && self.eat("{") {
+                    self.need("value")?;
+                    self.need(":")?;
+                    let v = self.expr(0)?;
+                    self.eat(",");
+                    self.need("}")?;
+                    v
+                } else if k == "std.json.Value.Null" {
+                    "-1".into()
+                } else if k == "std.sys.IoKind.Other" && self.eat("{") {
+                    self.need("code")?;
+                    let v = if self.eat(":") {
+                        self.expr(0)?
+                    } else {
+                        self.var("code")
+                    };
+                    self.need("}")?;
+                    let obj = self.rt("obj", &[]);
+                    self.put(&obj, "code", &v);
+                    obj
+                } else if k.starts_with("std.sys.OpenHow.")
+                    || k.starts_with("std.sys.IoKind.")
+                    || matches!(k.as_str(), "std.enc.Base64.Standard" | "tls.HashAlg.Sha256")
+                {
+                    self.lit(k.rsplit('.').next().unwrap())
+                } else if matches!(
+                    k.as_str(),
+                    "std.os.O_WRONLY"
+                        | "std.os.O_CREAT"
+                        | "std.os.O_EXCL"
+                        | "std.os.AT_SYMLINK_NOFOLLOW"
+                        | "std.os.AT_FDCWD"
+                        | "std.sys.BATCH_GUARD_BITS"
+                        | "std.sys.SIG_BLOCK"
+                        | "std.sys.SIG_SETMASK"
+                ) {
+                    self.rt(&k, &[])
+                } else if let Some(kind) = k.strip_prefix("std.sys.FileKind.") {
+                    self.lit(kind)
+                } else if matches!(k.as_str(), "std.f64.PI" | "std.f64.TAU") {
+                    let d = match k.as_str() {
+                        "std.f64.PI" => std::f64::consts::PI,
+                        _ => std::f64::consts::TAU,
+                    };
+                    self.rt("float", &[&d.to_bits().to_string()])
                 } else {
                     self.need("(")?;
                     let mut a = self.args()?;
-                    if let Some(s) = schema {
-                        a.push(s)
+                    if k == "std.json.encode" && a.len() == 1 {
+                        if let Some(ty) = self.types.get(&a[0]).cloned() {
+                            let key = self
+                                .aliases
+                                .get(&format!("{}.{ty}", self.scope))
+                                .or_else(|| self.aliases.get(&ty))
+                                .unwrap_or(&ty);
+                            if self.records.contains_key(key) {
+                                let data = self.schema(&ty, 0)?.to_string();
+                                schema = Some(self.lit(&data));
+                                k = "write_record".into();
+                            }
+                        }
                     }
-                    if k == "std.json.put_f64" && a.len() == 3 {
-                        let n = self.rt("format_float", &[&a[0], &a[2]]);
-                        let (_, var, _) = self.store.get(&a[1]).ok_or("float offset")?.clone();
-                        self.save(&var, &n);
-                        return Ok(n);
-                    }
-                    if k == "std.text.find_byte_in" && a.len() == 4 {
-                        let tail = a.pop().unwrap();
-                        let end = a.pop().unwrap();
-                        let start = a.pop().unwrap();
-                        let range = self.rt("bounds", &[&start, &end]);
-                        a.push(range);
-                        a.push(tail);
-                    }
+                    if matches!(
+                        k.as_str(),
+                        "std.hot.try_with_box" | "std.hot.try_with_box_mut"
+                    ) && a.len() == 2
+                    {
+                        let value = self.rt("std.hot.try_box_take", &[&a[0]]);
+                        let absent = self.cmp("eq", &value, "-1");
+                        let invoke = self.id();
+                        let end = self.id();
+                        self.save(&end, "-1");
+                        self.branch(&absent, &end, &invoke);
+                        self.label(&invoke);
+                        let tag = self.rt("index", &[&a[1], "0"]);
+                        let env = &a[1];
+                        let result = self.val(&format!(
+                            "call i64 @apply(i64 {tag}, i64 {env}, i64 {value})"
+                        ));
+                        self.rt("std.hot.try_box_put", &[&a[0], &value]);
+                        let wrapped = self.rt("some", &[&result]);
+                        self.save(&end, &wrapped);
+                        self.jump(&end);
+                        self.label(&end);
+                        self.load(&end)
+                    } else if k.starts_with("tls.")
+                        || k == "http.format_request_head"
+                        || k == "std.sys.Poll.register"
+                        || k.starts_with("std.sys.ProcSys.")
+                            && !matches!(
+                                k.as_str(),
+                                "std.sys.ProcSys.sigmask" | "std.sys.ProcSys.sigpending"
+                            )
+                    {
+                        if !known(&k) {
+                            return Err(format!("unsupported primitive {k}"));
+                        }
+                        let pack = self.rt("list", &[]);
+                        for arg in a {
+                            self.rt("push", &[&pack, &arg]);
+                        }
+                        self.rt(&k, &[&pack])
+                    } else {
+                        if let Some(s) = schema {
+                            a.push(s)
+                        }
+                        if k == "std.json.skip_value" && a.len() == 2 {
+                            let end = self.rt(&k, &[&a[0], &a[1]]);
+                            let (_, key, _) = self.store.get(&a[1]).ok_or("JSON offset")?.clone();
+                            self.save(&key, &end);
+                            if self.eat("?") {
+                                self.check();
+                            }
+                            return Ok(end);
+                        }
+                        if k == "std.json.put_f64" && a.len() == 3 {
+                            let n = self.rt("format_float", &[&a[0], &a[2]]);
+                            let (_, var, _) = self.store.get(&a[1]).ok_or("float offset")?.clone();
+                            self.save(&var, &n);
+                            return Ok(n);
+                        }
+                        if k == "copy_within" && a.len() == 4 {
+                            let range = self.rt("bounds", &[&a[2], &a[3]]);
+                            a.truncate(2);
+                            a.push(range);
+                        }
+                        if matches!(k.as_str(), "std.bytes.find_byte2" | "std.bytes.find_byte3")
+                            && a.len() >= 5
+                        {
+                            let span = self.rt("bounds", &[&a[1], &a[2]]);
+                            let options = self.rt("list", &[]);
+                            for v in &a[3..] {
+                                self.rt("push", &[&options, v]);
+                            }
+                            a.truncate(1);
+                            a.push(span);
+                            a.push(options);
+                        }
+                        if k == "Vec.with_capacity_u8" {
+                            k = "std.bytes.Bytes.new".into();
+                        }
+                        if k == "std.bytes.find_byte" {
+                            k = "std.text.find_byte_in".into();
+                        }
+                        if matches!(k.as_str(), "std.text.find_byte_in" | "std.bytes.find")
+                            && a.len() == 4
+                        {
+                            let tail = a.pop().unwrap();
+                            let end = a.pop().unwrap();
+                            let start = a.pop().unwrap();
+                            let range = self.rt("bounds", &[&start, &end]);
+                            a.push(range);
+                            a.push(tail);
+                        }
 
-                    if a.len() > 3 || !known(&k) {
-                        return Err(format!("unsupported primitive {k}/{}", a.len()));
+                        if k == "std.compress.gzip.GzipDecoder.push_bounded"
+                            && a.len() == 4
+                            && a[2] == "0"
+                        {
+                            a.remove(2);
+                        }
+                        if k == "std.sys.Fs.read_at" && a.len() == 4 {
+                            let range = self.rt("bounds", &[&a[1], &a[2]]);
+                            a.splice(1..3, [range]);
+                        }
+                        if k == "std.os.temp_name" && a.len() == 4 {
+                            let stamp = self.rt("bounds", &[&a[2], &a[3]]);
+                            a.truncate(2);
+                            a.push(stamp);
+                        }
+                        if a.len() > 3 || !known(&k) {
+                            return Err(format!("unsupported primitive {k}/{}", a.len()));
+                        }
+                        let result = if k == "std.sys.Env.var" && !self.direct_env && a.len() == 1 {
+                            let id = self.rt("env_id", &[]);
+                            self.val(&format!("call i64 @bc_lookup(i64 {id},i64 {})", a[0]))
+                        } else {
+                            self.rt(&k, &a.iter().map(String::as_str).collect::<Vec<_>>())
+                        };
+                        if k == "tar.Reader.with_options" {
+                            self.types.insert(result.clone(), "tar.Reader".into());
+                        }
+                        result
                     }
-                    self.rt(&k, &a.iter().map(String::as_str).collect::<Vec<_>>())
                 }
             }
-            _ if self.eat("(") => {
+            _ if (!self.vars.contains(&z) || self.t[self.i - 1].1 == self.t[self.i].1)
+                && self.eat("(") =>
+            {
                 if matches!(z.as_str(), "attributes" | "execute_plan") {
                     let a = self.args()?;
                     if a.len() > 3 {
@@ -703,45 +1474,7 @@ impl P {
                     }
                     self.rt(&z, &a.iter().map(String::as_str).collect::<Vec<_>>())
                 } else {
-                    let mut a = vec![];
-                    let mut resets = vec![];
-                    let mut modes = vec![];
-                    let call_line = self.t[self.i - 1].1;
-                    while !self.eat(")") {
-                        let mutable = self.eat("mut");
-                        modes.push(mutable);
-                        let v = self.expr(0)?;
-                        if mutable {
-                            let cell = self.rt("ref", &[&v]);
-                            let loc = self.store.get(&v).ok_or("mutable location")?.clone();
-                            resets.push((cell.clone(), loc));
-                            a.push(cell)
-                        } else {
-                            a.push(v)
-                        }
-                        if !self.eat(",") {
-                            self.need(")")?;
-                            break;
-                        }
-                    }
-                    self.calls.push((z.clone(), a.len()));
-                    self.mut_calls.push((z.clone(), modes, call_line));
-                    let result = self.val(&format!(
-                        "call i64 @b_{z}({})",
-                        a.iter()
-                            .map(|x| format!("i64 {x}"))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ));
-                    for (cell, (op, k, b)) in resets {
-                        let val = self.rt("deref", &[&cell]);
-                        if op == "var" {
-                            self.save(&k, &val)
-                        } else {
-                            self.rt(&op, &[&k, &b, &val]);
-                        }
-                    }
-                    result
+                    self.user_call(z, None)?
                 }
             }
             _ if z
@@ -754,31 +1487,52 @@ impl P {
             {
                 self.need("{")?;
                 self.calls.push((z.clone(), 0));
-                let id = self.val(&format!("call i64 @b_{z}()"));
+                let mut id = self.val(&format!("call i64 @b_{z}()"));
+                let mut assigned = Vec::new();
+                self.types.insert(id.clone(), z.clone());
                 while !self.eat("}") {
+                    if self.eat("..") {
+                        let base = self.expr(0)?;
+                        id = self.rt("clone", &[&base]);
+                        self.types.insert(id.clone(), z.clone());
+                        self.eat(",");
+                        self.need("}")?;
+                        break;
+                    }
                     let k = self.take()?;
                     let v = if self.eat(":") {
                         self.expr(0)?
                     } else {
                         self.load(&k)
                     };
-                    self.put(&id, &k, &v);
-                    if !self.eat(",") {
+                    assigned.push((k, v));
+                    if !self.eat(",") && self.t[self.i].1 == self.t[self.i - 1].1 {
                         self.need("}")?;
                         break;
                     }
                 }
+                for (k, v) in assigned {
+                    self.put(&id, &k, &v);
+                }
                 id
             }
-            _ => self.var(&z),
+            _ if self.vars.contains(&z) || self.constants.contains(&z) => self.var(&z),
+            _ => return Err(format!("unknown variable {z}")),
         };
         loop {
             if self.eat("?") {
                 self.check();
                 continue;
             }
+            if self.at(0) == "[" && self.t[self.i].1 > self.t[self.i - 1].1 {
+                break;
+            }
             if self.eat("[") {
-                let idx = self.expr(2)?;
+                let idx = if self.at(0) == ".." {
+                    "0".to_string()
+                } else {
+                    self.expr(2)?
+                };
                 if self.eat("..") {
                     let n = self.expr(0)?;
                     x = self.rt("slice", &[&x, &idx, &n])
@@ -790,9 +1544,57 @@ impl P {
                 self.need("]")?;
                 continue;
             }
+            if self.at(0) == "."
+                && self.t[self.i].1 > self.t[self.i - 1].1
+                && self.at(1).starts_with(|c: char| c.is_ascii_uppercase())
+            {
+                break;
+            }
             if self.eat(".") {
                 let mut m = self.take()?;
-                if self.eat("(") {
+                if self.t[self.i - 1].1 == self.t[self.i].1 && self.eat("(") {
+                    if m == "get" && self.eat(")") {
+                        x = self.rt("unwrap", &[&x]);
+                        continue;
+                    }
+                    if let Some(ty) = self.types.get(&x) {
+                        if ty == "tar.Reader" {
+                            m = format!("tar_{m}");
+                        }
+                        let ty = self.aliases.get(ty).unwrap_or(ty);
+                        let key = format!("{ty}.{m}");
+                        if let Some(&mutable) = self.methods.get(&key) {
+                            x = self.user_call(key, Some((x, mutable)))?;
+                            continue;
+                        }
+                    }
+                    if !known(&m)
+                        && !matches!(
+                            m.as_str(),
+                            "get"
+                                | "sort_by"
+                                | "sort_by_key"
+                                | "sort_unstable_by"
+                                | "keys_view"
+                                | "lookup_str"
+                                | "view_of"
+                                | "view_at"
+                                | "view_range"
+                                | "push_str_range"
+                        )
+                    {
+                        let suffix = format!(".{m}");
+                        let mut candidates = self
+                            .methods
+                            .iter()
+                            .filter(|(k, _)| k.ends_with(&suffix) && k.contains('.'));
+                        if let Some((key, &mutable)) = candidates.next() {
+                            if candidates.next().is_none() {
+                                x = self.user_call(key.clone(), Some((x, mutable)))?;
+                                continue;
+                            }
+                        }
+                    }
                     if matches!(m.as_str(), "sort_by" | "sort_unstable_by") && self.at(0) == "|" {
                         self.sort_by(&x, false)?;
                         continue;
@@ -802,7 +1604,8 @@ impl P {
                         if a.len() != 3 {
                             return Err("push_str_range".into());
                         }
-                        let part = self.rt("slice", &[&a[0], &a[1], &a[2]]);
+                        let end = self.rt("+", &[&a[1], &a[2]]);
+                        let part = self.rt("slice", &[&a[0], &a[1], &end]);
                         x = self.rt("push_bytes", &[&x, &part]);
                         continue;
                     }
@@ -810,20 +1613,82 @@ impl P {
                         self.sort_by(&x, true)?;
                         continue;
                     }
-                    if m == "get" {
-                        m = "lookup".into()
+                    if m == "view_at" {
+                        m = "at".into();
+                    }
+                    if m == "to_bits" && self.types.get(&x).is_none_or(|ty| ty != "f32") {
+                        m = "to_bits64".into();
+                    }
+                    match m.as_str() {
+                        "slice_u8" => m = "slice".into(),
+                        "get" | "lookup_str" => m = "lookup".into(),
+                        "push_f64_shortest" => m = "std.text.push_f64_shortest".into(),
+                        "values_view" | "values" if self.at(0) == ")" => m = "object_values".into(),
+                        "keys" | "keys_view" if self.at(0) == ")" => m = "object_keys".into(),
+                        "view_range" => m = "slice".into(),
+                        _ => {}
                     }
                     let mut a = self.args()?;
                     a.insert(0, x.clone());
+                    if matches!(
+                        m.as_str(),
+                        "leading_zeros" | "trailing_zeros" | "count_ones" | "swap_bytes"
+                    ) && a.len() == 1
+                    {
+                        let width = match self.types.get(&x).map(String::as_str) {
+                            Some("u8") => "8",
+                            Some("u16") => "16",
+                            Some("u32") => "32",
+                            _ => "64",
+                        };
+                        x = self.rt(&m, &[&x, width]);
+                        continue;
+                    }
+                    if matches!(m.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul")
+                        && a.len() == 2
+                    {
+                        let width = match self.types.get(&x).map(String::as_str) {
+                            Some("u8") => "8",
+                            Some("u16") => "16",
+                            Some("u32") => "32",
+                            _ => "64",
+                        };
+                        x = self.rt(&m, &[&x, &a[1], width]);
+                        continue;
+                    }
+                    if m == "push_u64_pad_start" && a.len() == 4 {
+                        let spec = self.rt("bounds", &[&a[2], &a[3]]);
+                        a.truncate(2);
+                        a.push(spec);
+                    }
+                    if m == "copy_within" && a.len() == 4 {
+                        let span = self.rt("bounds", &[&a[2], &a[3]]);
+                        x = self.rt("copy_within", &[&a[0], &a[1], &span]);
+                        continue;
+                    }
                     if !matches!(m.as_str(), "view_of") {
                         if a.len() > 3 || !known(&m) {
                             return Err(format!("unsupported method {m}/{}", a.len()));
                         }
-                        x = self.rt(&m, &a.iter().map(String::as_str).collect::<Vec<_>>())
+                        x = self.rt(&m, &a.iter().map(String::as_str).collect::<Vec<_>>());
+                        if matches!(m.as_str(), "slice_mut" | "slice_u8_mut") {
+                            self.types.insert(x.clone(), "[u8]".into());
+                        }
+                        if let Some(ty) = m.strip_prefix("to_") {
+                            self.types.insert(x.clone(), ty.into());
+                        }
                     }
                 } else {
-                    x = if m == "len" {
-                        self.rt("length", &[&x])
+                    x = if let Ok(index) = m.parse::<usize>() {
+                        let i = index.to_string();
+                        let item = self.rt("index", &[&x, &i]);
+                        self.store.insert(item.clone(), ("assign".into(), x, i));
+                        item
+                    } else if m == "len" {
+                        let value = self.rt("length", &[&x]);
+                        let field = self.lit("len");
+                        self.store.insert(value.clone(), ("set".into(), x, field));
+                        value
                     } else {
                         self.field(&x, &m)
                     }
@@ -834,8 +1699,19 @@ impl P {
                 let op = if self.at(0) == ">" { "lshr" } else { "shl" };
                 self.i += 2;
                 let y = self.expr(7)?;
-                x = self.val(&format!("{op} i64 {x}, {y}"));
+                if self.types.get(&x).is_some_and(|ty| ty == "simd") {
+                    x = self.rt(&format!("lane.{op}"), &[&x, &y]);
+                    continue;
+                }
+                let raw = self.rt("raw", &[&x]);
+                let shift = self.val(&format!("and i64 {y}, 63"));
+                let result = self.val(&format!("{op} i64 {raw}, {shift}"));
+                x = self.rt("uint", &[&result]);
                 continue;
+            }
+            // A leading minus on the next line can begin the tail expression.
+            if self.at(0) == "-" && self.t[self.i].1 > self.t[self.i - 1].1 && self.at(1) == "(" {
+                break;
             }
             let prec = match self.at(0) {
                 ".." => 1,
@@ -852,6 +1728,52 @@ impl P {
                 break;
             }
             let op = self.take()?;
+            if op == "is" && self.at(0) == "." && self.at(1) == "Null" {
+                self.i += 2;
+                let empty = self.cmp("eq", &x, "-1");
+                let tag = self.lit("Null");
+                let variant = self.rt("variant_is", &[&x, &tag]);
+                x = self.val(&format!("or i64 {empty}, {variant}"));
+                continue;
+            }
+            if op == "is"
+                && self.at(0) == "."
+                && matches!(self.at(1), "Err" | "Ok")
+                && self.at(2) != "("
+            {
+                self.i += 1;
+                let key = self.take()?;
+                let tag = self.lit(&key);
+                x = self.rt("variant_is", &[&x, &tag]);
+                continue;
+            }
+            if op == "is" && self.at(0) == "." && self.at(2) == "|" && self.at(3) == "." {
+                let mut matches = "0".to_owned();
+                loop {
+                    self.need(".")?;
+                    let key = self.take()?;
+                    let tag = self.lit(&key);
+                    let yes = self.rt("variant_is", &[&x, &tag]);
+                    matches = self.val(&format!("or i64 {matches}, {yes}"));
+                    if !self.eat("|") {
+                        break;
+                    }
+                }
+                x = matches;
+                continue;
+            }
+            if op == "is" {
+                if let Some((tag, off)) = self.enum_prefix() {
+                    if self.at(off + 2) == "{"
+                        && self
+                            .payloads
+                            .contains(&format!("{tag}.{}", self.at(off + 1)))
+                    {
+                        x = self.arm(&x)?;
+                        continue;
+                    }
+                }
+            }
             if op == "is"
                 && self.at(0) == "."
                 && matches!(self.at(1), "List" | "Object" | "Bool")
@@ -875,26 +1797,44 @@ impl P {
                 x = self.rt("is_str", &[&x]);
                 continue;
             }
+            if op == "is"
+                && self.at(0) == "."
+                && self.at(1) != "Some"
+                && (self.at(2) == "("
+                    || self.at(2) == "{"
+                        && (self.at(3) == ".."
+                            || matches!(self.at(4), "," | ":")
+                            || self.at(4) == "}" && matches!(self.at(5), "{" | "&&" | "||" | ")")))
+            {
+                x = self.single_arm(&x)?;
+                continue;
+            }
+            if op == "is" && self.type_name(0) == "std.sys.IoKind.Other" {
+                x = self.single_arm(&x)?;
+                continue;
+            }
             if op == "is" && self.at(0) == "std" && self.at(2) == "Option" {
                 self.i += 3;
             }
+            if op == "is" && self.at(0) == "Option" && self.at(1) == "." {
+                self.i += 1;
+            }
             if op == "is" && self.at(1) == "Some" {
                 if self.at(2) == "{" {
-                    self.i += 3;
-                    let k = self.take()?;
-                    self.need("}")?;
-                    if k != ".." {
-                        self.save(&k, &x)
-                    }
-                    x = self.cmp("ne", &x, "-1");
+                    x = self.single_arm(&x)?;
                     continue;
                 }
                 self.i += 2;
                 self.need("(")?;
+                if self.at(1) == "." {
+                    let val = self.expr(0)?;
+                    self.need(")")?;
+                    x = self.rt("eq", &[&x, &val]);
+                    continue;
+                }
                 let k = self.take()?;
                 self.need(")")?;
-                self.save(&k, &x);
-                x = self.cmp("ne", &x, "-1");
+                x = self.some_pattern(&x, &k);
                 continue;
             }
             if matches!(op.as_str(), "??" | "||" | "&&") {
@@ -903,19 +1843,26 @@ impl P {
                 self.save(&end, &x);
                 if op == "??" {
                     let none = self.cmp("eq", &x, "-1");
-                    self.branch(&none, &rhs, &end)
+                    let error = self.rt("error", &[]);
+                    let missing = self.val(&format!("or i64 {none}, {error}"));
+                    self.branch(&missing, &rhs, &end)
                 } else if op == "||" {
                     self.branch(&x, &end, &rhs)
                 } else {
                     self.branch(&x, &rhs, &end)
                 }
                 self.label(&rhs);
-                let fail = self.eat("fail");
-                let v = self.expr(prec + 1)?;
-                if fail {
-                    self.abort(&v)
+                if op == "??" {
+                    self.rt("catch", &[]);
+                }
+                if self.at(0) == "{" {
+                    let v = self.value_block()?;
+                    self.save(&end, &v);
+                } else if matches!(self.at(0), "break" | "continue" | "return" | "fail") {
+                    self.stmt(false)?;
                 } else {
-                    self.save(&end, &v)
+                    let v = self.expr(prec + 1)?;
+                    self.save(&end, &v);
                 }
                 self.jump(&end);
                 self.label(&end);
@@ -923,10 +1870,8 @@ impl P {
                 continue;
             }
             let y = self.expr(prec + 1)?;
-            if self.numeric
-                && matches!(op.as_str(), "+" | "-" | "*" | "/" | "<" | ">" | "<=" | ">=")
-            {
-                x = self.rt(&op, &[&x, &y]);
+            if self.types.get(&x).is_some_and(|ty| ty == "simd") {
+                x = self.rt(&format!("lane.{op}"), &[&x, &y]);
                 continue;
             }
             x = match op.as_str() {
@@ -935,33 +1880,60 @@ impl P {
                     let v = self.rt("eq", &[&x, &y]);
                     self.cmp("eq", &v, "0")
                 }
-                "<" | ">" | "<=" | ">=" => self.cmp(
-                    match op.as_str() {
-                        "<" => "ult",
-                        ">" => "ugt",
-                        "<=" => "ule",
-                        _ => "uge",
-                    },
-                    &x,
-                    &y,
-                ),
                 ".." => self.rt("range", &[&x, &y]),
-                _ => self.val(&format!(
-                    "{} i64 {x}, {y}",
-                    match op.as_str() {
-                        "+" => "add",
-                        "-" => "sub",
-                        "*" => "mul",
-                        "/" => "udiv",
-                        "%" => "urem",
-                        "^" => "xor",
+                "&" | "|" | "^" => {
+                    let a = self.rt("raw", &[&x]);
+                    let b = self.rt("raw", &[&y]);
+                    let instr = match op.as_str() {
+                        "&" => "and",
                         "|" => "or",
-                        _ => "and",
-                    }
-                )),
+                        _ => "xor",
+                    };
+                    let raw = self.val(&format!("{instr} i64 {a}, {b}"));
+                    self.rt("uint", &[&raw])
+                }
+                _ => self.rt(&op, &[&x, &y]),
             };
         }
         Ok(x)
+    }
+    fn recur_loop(&mut self, requires_value: bool) -> R<String> {
+        self.need("(")?;
+        let mut keys = vec![];
+        let mut restore = vec![];
+        while !self.eat(")") {
+            let name = self.take()?;
+            if self.vars.contains(&name) {
+                restore.push((name.clone(), self.load(&name)));
+            }
+            if self.eat(":") {
+                self.ty()?;
+            }
+            self.need("=")?;
+            let init = self.expr(0)?;
+            self.save(&name, &init);
+            keys.push(name);
+            self.eat(",");
+        }
+        let top = self.id();
+        let end = self.id();
+        self.recur_args.insert(top.clone(), keys);
+        self.jump(&top);
+        self.label(&top);
+        self.loops.push((top.clone(), end.clone()));
+        self.block(false)?;
+        self.end_iter(end.clone());
+        self.recur_args.remove(&top);
+        for (k, v) in restore {
+            self.save(&k, &v);
+        }
+        if self.vars.contains(&end) {
+            Ok(self.load(&end))
+        } else if requires_value {
+            Err("loop needs a result".into())
+        } else {
+            Ok("0".into())
+        }
     }
     fn iter(&mut self, k: &str, it: &str) -> String {
         let idx = self.id();
@@ -995,9 +1967,8 @@ impl P {
         }
     }
     fn ret(&mut self, v: &str) {
-        self.write_back();
-        self.rt("leave", &[]);
-        self.emit(&format!("ret i64 {v}"));
+        self.save(".result", v);
+        self.jump(&self.exit.clone());
         let dead = self.id();
         self.label(&dead)
     }
@@ -1009,7 +1980,23 @@ impl P {
         }
         Ok(())
     }
-    fn arm(&mut self, v: &str) -> R<String> {
+    fn some_pattern(&mut self, v: &str, name: &str) -> String {
+        match name {
+            "false" => self.cmp("eq", v, "0"),
+            "true" => self.cmp("eq", v, "1"),
+            _ => {
+                if name != "_" {
+                    let inner = self.rt("option_inner", &[v]);
+                    if let Some(ty) = self.types.get(v).cloned() {
+                        self.types.insert(inner.clone(), ty);
+                    }
+                    self.save(name, &inner);
+                }
+                self.cmp("ne", v, "-1")
+            }
+        }
+    }
+    fn enum_prefix(&self) -> Option<(String, usize)> {
         let mut tag = self.at(0).to_owned();
         let mut off = 1;
         while !self.enums.contains(&tag) && self.at(off) == "." {
@@ -1017,17 +2004,96 @@ impl P {
             tag += self.at(off + 1);
             off += 2;
         }
-        if self.enums.contains(&tag) && self.at(off) == "." {
+        if let Some(name) = self
+            .aliases
+            .get(&format!("{}.{}", self.at(0), self.at(2)))
+            .filter(|n| self.enums.contains(*n))
+        {
+            tag = name.clone();
+            off = 3;
+        }
+        (self.enums.contains(&tag) && self.at(off) == ".").then_some((tag, off))
+    }
+    fn arm(&mut self, v: &str) -> R<String> {
+        let mut result = self.single_arm(v)?;
+        while self.eat("|") {
+            let other = self.single_arm(v)?;
+            result = self.val(&format!("or i64 {result}, {other}"));
+        }
+        Ok(result)
+    }
+    fn single_arm(&mut self, v: &str) -> R<String> {
+        if self.at(0) == "std" && self.at(1) == "." && self.at(2) == "Option" {
+            self.i += 3;
+        }
+        if self.at(0) == "Option" && self.at(1) == "." {
+            self.i += 1;
+        }
+        if self.at(0) == "." && self.at(1) == "None" && self.at(2) == "{" && self.at(3) == "}" {
+            self.i += 4;
+            return Ok(self.cmp("eq", v, "-1"));
+        }
+        if self.at(0) == "." && self.at(1) == "Some" && self.at(2) == "{" {
+            self.i += 3;
+            let name = self.take()?;
+            let key = if self.eat(":") { self.take()? } else { name };
+            self.eat(",");
+            self.need("}")?;
+            if key != ".." {
+                self.save(&key, v);
+            }
+            return Ok(self.cmp("ne", v, "-1"));
+        }
+        if self.eat("(") {
+            let mut ok = "1".to_string();
+            let mut i = 0;
+            while !self.eat(")") {
+                let item = self.rt("index", &[v, &i.to_string()]);
+                let test = self.single_arm(&item)?;
+                ok = self.val(&format!("and i64 {ok}, {test}"));
+                i += 1;
+                self.eat(",");
+            }
+            return Ok(ok);
+        }
+        if self.type_name(0) == "std.sys.IoKind.Other" {
+            self.i += 7;
+            self.need("{")?;
+            let key = self.take()?;
+            self.need("}")?;
+            let code = self.field(v, "code");
+            self.save(&key, &code);
+            return Ok(self.cmp("ne", &code, "-1"));
+        }
+        if let Some((tag, off)) = self.enum_prefix() {
             self.i += off + 1;
             let id = self.take()?;
             let actual = self.rt("variant", &[v]);
-            let expected = self.lit(&format!("{tag}.{id}"));
+            let expected = if matches!(tag.as_str(), "std.sys.Exit" | "std.Result") {
+                self.lit(&id)
+            } else {
+                self.lit(&format!("{tag}.{id}"))
+            };
+            if self.eat("(") {
+                let mut i = 0;
+                while !self.eat(")") {
+                    let name = self.take()?;
+                    let field = self.field(v, &i.to_string());
+                    self.save(&name, &field);
+                    self.eat(",");
+                    i += 1;
+                }
+            }
             if self.eat("{") {
                 while !self.eat("}") {
                     let k = self.take()?;
                     if k != ".." {
                         let x = self.field(v, &k);
-                        self.save(&k, &x);
+                        let name = if self.eat(":") { self.take()? } else { k };
+                        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                            return Err("invalid pattern binding".into());
+                        }
+                        self.save(&name, &x);
                     }
                     self.eat(",");
                 }
@@ -1038,21 +2104,195 @@ impl P {
         if self.eat("_") {
             return Ok("1".into());
         }
+        if self.at(1) == "=>"
+            && self.at(0).starts_with(|c: char| c.is_ascii_lowercase())
+            && !matches!(self.at(0), "true" | "false")
+            && !self.constants.contains(self.at(0))
+        {
+            let key = self.take()?;
+            self.save(&key, v);
+            return Ok("1".into());
+        }
         if self.at(0) == "." && self.at(1) == "Some" && self.at(2) == "(" {
             self.i += 3;
             let name = self.take()?;
             self.need(")")?;
-            self.save(&name, v);
-            return Ok(self.cmp("ne", v, "-1"));
+            return Ok(self.some_pattern(v, &name));
+        }
+        if self.at(0) == "." && self.at(2) == "(" {
+            self.i += 1;
+            let tag = self.take()?;
+            self.need("(")?;
+            let expected = self.lit(&tag);
+            let mut i = 0;
+            while !self.eat(")") {
+                let key = self.take()?;
+                let x = self.rt("variant_field", &[v, &i.to_string()]);
+                if key == "std"
+                    && self.at(0) == "."
+                    && self.at(2) == "."
+                    && self.at(4) == "{"
+                    && self.at(5) == ".."
+                {
+                    self.i += 4;
+                    self.skip("{", "}")?;
+                } else {
+                    self.save(&key, &x);
+                }
+                i += 1;
+                if !self.eat(",") {
+                    self.need(")")?;
+                    break;
+                }
+            }
+            return Ok(self.rt("variant_is", &[v, &expected]));
+        }
+        if self.at(0) == "." && !matches!(self.at(1), "None" | "Less" | "Equal" | "Greater") {
+            self.i += 1;
+            let name = self.take()?;
+            let tag = self.lit(&name);
+            if self.eat("{") {
+                while !self.eat("}") {
+                    let field = self.take()?;
+                    if field != ".." {
+                        let value = self.field(v, &field);
+                        let key = if self.eat(":") { self.take()? } else { field };
+                        self.save(&key, &value);
+                    }
+                    self.eat(",");
+                }
+            }
+            return Ok(self.rt("variant_is", &[v, &tag]));
         }
         let k = self.expr(0)?;
         Ok(self.rt("eq", &[v, &k]))
     }
+    fn try_block(&mut self, tail: bool, lhs: Option<String>) -> R<()> {
+        let end = self.id();
+        let catch = self.id();
+        let old = std::mem::replace(&mut self.catch, catch.clone());
+        let start = self.i;
+        self.skip("{", "}")?;
+        if self.eat("catch") {
+            self.skip("{", "}")?;
+        }
+        let tail = tail && self.at(0) == "}";
+        self.i = start;
+        if let Some(k) = &lhs {
+            let v = self.value_block()?;
+            self.save(k, &v);
+        } else {
+            self.block(tail)?
+        }
+        self.catch = old;
+        self.jump(&end);
+        self.label(&catch);
+        let e = self.rt("catch", &[]);
+        if !self.eat("catch") {
+            if let Some(k) = lhs {
+                self.save(&k, "-1");
+            }
+            self.jump(&end);
+            self.label(&end);
+            return Ok(());
+        }
+        self.need("{")?;
+
+        while !self.eat("}") {
+            let pattern = self.type_name(0);
+            let gzip = self
+                .type_name(0)
+                .starts_with("std.compress.gzip.GzipError.");
+            let mut typ = self.take()?;
+            while self.eat(".") {
+                typ = self.take()?
+            }
+            if typ.starts_with(|c: char| c.is_ascii_lowercase()) {
+                self.save(&typ, &e);
+            }
+            let next = self.id();
+            if pattern.starts_with("http.FetchError.") {
+                let tag = self.lit(&pattern);
+                let actual = self.rt("variant", &[&e]);
+                let valid = self.rt("eq", &[&actual, &tag]);
+                let y = self.id();
+                self.branch(&valid, &y, &next);
+                self.label(&y)
+            } else if gzip {
+                let tag = self.lit(&typ);
+                let valid = self.rt("eq", &[&e, &tag]);
+                let y = self.id();
+                self.branch(&valid, &y, &next);
+                self.label(&y)
+            } else if matches!(typ.as_str(), "Invalid" | "Errno" | "IoError") {
+                let why = self.field(
+                    &e,
+                    match typ.as_str() {
+                        "Errno" => "code",
+                        "IoError" => "kind",
+                        _ => "why",
+                    },
+                );
+                let valid = self.cmp("ne", &why, "-1");
+                let y = self.id();
+                self.branch(&valid, &y, &next);
+                self.label(&y)
+            }
+            if self.eat("{") {
+                while !self.eat("}") {
+                    let k = self.take()?;
+                    if k == ".." {
+                        self.eat(",");
+                        continue;
+                    }
+                    let v = self.field(&e, &k);
+                    let binding = if self.eat(":") { self.take()? } else { k };
+                    self.save(&binding, &v);
+                    self.eat(",");
+                }
+            }
+            self.need("=>")?;
+            if let ("{", Some(k)) = (self.at(0), lhs.as_ref()) {
+                let v = self.value_block()?;
+                self.save(k, &v);
+            } else if self.at(0) == "{" {
+                self.block(tail)?
+            } else if let Some(k) = lhs
+                .as_ref()
+                .filter(|_| !matches!(self.at(0), "fail" | "return" | "continue" | "break"))
+            {
+                let v = self.expr(0)?;
+                self.save(k, &v)
+            } else if !matches!(
+                self.at(0),
+                "if" | "fail" | "return" | "continue" | "break" | "let"
+            ) && self.at(1) != "="
+            {
+                let v = self.expr(0)?;
+                if tail {
+                    self.ret(&v)
+                }
+            } else {
+                self.stmt(tail)?
+            }
+            self.jump(&end);
+            self.label(&next);
+            self.eat(",");
+        }
+        self.abort(&e);
+        self.jump(&end);
+        self.label(&end);
+        Ok(())
+    }
     fn stmt(&mut self, tail: bool) -> R<()> {
+        if self.at(0) == "{" {
+            return self.block(false);
+        }
         if self.eat("assert") {
             let l = self.t[self.i - 1].1;
             let v = self.expr(0)?;
-            if !matches!(self.at(0), ";" | "}" | "0u8") && self.t[self.i].1 == self.t[self.i - 1].1
+            if !matches!(self.at(0), "," | ";" | "}" | "0u8")
+                && self.t[self.i].1 == self.t[self.i - 1].1
             {
                 return Err("incomplete assert expression".into());
             }
@@ -1067,30 +2307,54 @@ impl P {
             self.label(&ok);
             return Ok(());
         }
-        if self.eat("provide") {
+        if self.at(0) == "scope" && self.at(1) == "{" {
+            self.i += 1;
+            let mark = self.rt("scope_mark", &[]);
+            let start = self.i;
             self.skip("{", "}")?;
-            return self.block(tail);
+            let yields = tail && self.at(0) == "}";
+            self.i = start;
+            self.block(yields)?;
+            self.rt("scope_drain", &[&mark]);
+            return Ok(());
         }
-        if self.eat("defer") {
-            self.need("{")?;
-            self.need("let")?;
-            self.need("_")?;
-            self.need("=")?;
-            self.need("try")?;
-            self.need("std")?;
-            self.need(".")?;
-            self.need("sys")?;
-            self.need(".")?;
-            self.need("Fs")?;
-            self.need(".")?;
-            if !self.eat("close") && !self.eat("remove_tree") {
-                return Err("unsupported defer".into());
+        if self.eat("provide") {
+            let saved = self.provide()?;
+            let start = self.i;
+            self.skip("{", "}")?;
+            let yields = tail && self.at(0) == "}";
+            self.i = start;
+            self.block(yields)?;
+            self.restore_env(saved);
+            return Ok(());
+        }
+        let on_error = self.eat("errdefer");
+        if on_error || self.eat("defer") {
+            if !self.loops.is_empty() {
+                return Err("defer in loop".into());
             }
-            self.need("(")?;
-            let id = self.expr(0)?;
-            self.need(")")?;
-            self.need("}")?;
-            self.rt("defer", &[&id]);
+            let start = self.i;
+            let flag = self.id();
+            self.save(&flag, "1");
+            let pos = self.body.len();
+            let done = self.id();
+            let old = std::mem::replace(&mut self.catch, done.clone());
+            if self.at(0) == "{" {
+                self.block(false)?;
+            } else {
+                self.expr(0)?;
+            }
+            if self.t[start..self.i]
+                .iter()
+                .any(|(t, _)| matches!(t.as_str(), "defer" | "return" | "assert"))
+            {
+                return Err("unsupported control flow in defer".into());
+            }
+            self.jump(&done);
+            self.label(&done);
+            self.catch = old;
+            let body = self.body.split_off(pos);
+            self.deferred.push((flag, body, on_error));
             return Ok(());
         }
         if self.eat("if") {
@@ -1136,6 +2400,34 @@ impl P {
             self.label(&end);
             return Ok(());
         }
+        if self.at(0) == "loop" && self.at(1) == "(" {
+            self.i += 1;
+            let v = self.recur_loop(false)?;
+            if tail && self.at(0) == "}" {
+                self.ret(&v)
+            }
+            return Ok(());
+        }
+        if self.eat("recur") {
+            self.need("(")?;
+            let values = self.args()?;
+            let top = self.loops.last().ok_or("recur outside loop")?.0.clone();
+            let names = self
+                .recur_args
+                .get(&top)
+                .ok_or("recur outside parameterized loop")?
+                .clone();
+            if names.len() != values.len() {
+                return Err("recur arity".into());
+            }
+            for (name, value) in names.iter().zip(values) {
+                self.save(name, &value);
+            }
+            self.jump(&top);
+            let dead = self.id();
+            self.label(&dead);
+            return Ok(());
+        }
         if self.eat("while") || self.eat("loop") {
             let cond = self.t[self.i - 1].0 == "while";
             let top = self.id();
@@ -1148,7 +2440,11 @@ impl P {
             self.label(&body);
             self.loops.push((top, end.clone()));
             self.block(false)?;
-            self.end_iter(end);
+            self.end_iter(end.clone());
+            if tail && self.at(0) == "}" && self.vars.contains(&end) {
+                let value = self.load(&end);
+                self.ret(&value);
+            }
             return Ok(());
         }
         if self.eat("for") {
@@ -1165,6 +2461,17 @@ impl P {
         }
         if self.eat("break") || self.eat("continue") {
             let (top, end) = self.loops.last().ok_or("loop")?.clone();
+            if self.t[self.i - 1].0 == "break"
+                && !matches!(self.at(0), "}" | ";" | "," | "")
+                && self.t[self.i - 1].1 == self.t[self.i].1
+            {
+                let value = self.expr(0)?;
+                self.save(&end, &value);
+                self.jump(&end);
+                let dead = self.id();
+                self.label(&dead);
+                return Ok(());
+            }
             self.jump(if self.t[self.i - 1].0 == "break" {
                 &end
             } else {
@@ -1192,7 +2499,12 @@ impl P {
                 if self.at(0) == "{" {
                     self.block(yields)?
                 } else {
-                    if yields {
+                    if yields
+                        && !matches!(
+                            self.at(0),
+                            "return" | "fail" | "break" | "continue" | "assert"
+                        )
+                    {
                         let v = self.expr(0)?;
                         self.ret(&v)
                     } else {
@@ -1208,7 +2520,7 @@ impl P {
             return Ok(());
         }
         if self.eat("return") {
-            let v = if self.at(0) == "}" {
+            let v = if matches!(self.at(0), "}" | "," | ";") {
                 "0".into()
             } else {
                 self.expr(0)?
@@ -1225,6 +2537,45 @@ impl P {
         let mut bytes = false;
         if self.eat("let") {
             self.eat("mut");
+            if self.eat("(") {
+                let mut keys = vec![];
+                while !self.eat(")") {
+                    keys.push(self.take()?);
+                    if !self.eat(",") {
+                        self.need(")")?;
+                        break;
+                    }
+                }
+                if self.eat(":") {
+                    self.ty()?;
+                }
+                self.need("=")?;
+                let tuple = self.expr(0)?;
+                for (i, k) in keys.iter().enumerate() {
+                    let val = self.rt("index", &[&tuple, &i.to_string()]);
+                    self.save(k, &val);
+                }
+                return Ok(());
+            }
+            if self.at(0) == "." && self.at(1) == "Some" {
+                self.i += 2;
+                self.need("(")?;
+                let name = self.take()?;
+                self.need(")")?;
+                self.need("=")?;
+                let value = self.expr(0)?;
+                self.need("else")?;
+                let present = self.cmp("ne", &value, "-1");
+                let yes = self.id();
+                let no = self.id();
+                self.branch(&present, &yes, &no);
+                self.label(&no);
+                self.block(false)?;
+                self.jump(&yes);
+                self.label(&yes);
+                self.save(&name, &value);
+                return Ok(());
+            }
             if self.eat(".") {
                 self.need("List")?;
                 self.need("{")?;
@@ -1244,130 +2595,133 @@ impl P {
                 self.save(&name, &value);
                 return Ok(());
             }
-            let name = self.take()?;
+            let name = self.path_name()?;
             if self.eat("{") {
                 let mut f = vec![];
                 while !self.eat("}") {
                     let k = self.take()?;
                     if k != ".." {
-                        f.push(k)
+                        let binding = if self.eat(":") {
+                            self.take()?
+                        } else {
+                            k.clone()
+                        };
+                        f.push((k, binding))
                     }
                     self.eat(",");
                 }
                 self.need("=")?;
                 let obj = self.expr(0)?;
-                for k in f {
+                for (k, binding) in f {
                     let v = self.field(&obj, &k);
-                    self.save(&k, &v)
+                    self.save(&binding, &v)
                 }
                 return Ok(());
             }
             if self.eat(":") {
+                if self.at(0) == "u32" {
+                    self.u32s.insert(name.clone());
+                }
+                self.types.insert(name.clone(), self.type_name(0));
                 bytes = self.at(0) == "Vec" && self.at(2) == "u8";
                 self.ty()?
             }
             self.need("=")?;
             lhs = Some(name)
         }
+        if self.vars.contains(self.at(0))
+            && self.at(1) == "="
+            && self.at(2) == "try"
+            && self.at(3) == "{"
+        {
+            lhs = Some(self.take()?);
+            self.need("=")?;
+        }
         if self.at(0) == "try" && self.at(1) == "{" {
             self.i += 1;
-            let end = self.id();
-            let catch = self.id();
-            let old = std::mem::replace(&mut self.catch, catch.clone());
-            if let Some(k) = &lhs {
-                let v = self.value_block()?;
-                self.save(k, &v);
-            } else {
-                self.block(tail)?
-            }
-            self.catch = old;
-            self.jump(&end);
-            self.label(&catch);
-            self.need("catch")?;
-            self.need("{")?;
-            let e = self.rt("catch", &[]);
-            self.save("e", &e);
-            while !self.eat("}") {
-                let mut typ = self.take()?;
-                while self.eat(".") {
-                    typ = self.take()?
-                }
-                let next = self.id();
-                if typ == "Invalid" {
-                    let why = self.field(&e, "why");
-                    let valid = self.cmp("ne", &why, "-1");
-                    let y = self.id();
-                    self.branch(&valid, &y, &next);
-                    self.label(&y)
-                }
-                if self.eat("{") {
-                    while !self.eat("}") {
-                        let k = self.take()?;
-                        if k == ".." {
-                            self.eat(",");
-                            continue;
-                        }
-                        let v = self.field(&e, &k);
-                        self.save(&k, &v);
-                        self.eat(",");
-                    }
-                }
-                self.need("=>")?;
-                if self.at(0) == "{" {
-                    self.block(tail)?
-                } else if self.at(0) == "fail" && self.at(1) == "std" {
-                    while self.at(0) != "," || self.at(1) != "}" {
-                        self.take()?;
-                    }
-                    self.abort(&e)
-                } else if lhs.is_some() && !matches!(self.at(0), "fail" | "return") {
-                    let v = self.expr(0)?;
-                    self.save(lhs.as_ref().unwrap(), &v)
-                } else if tail && self.at(0) != "fail" && self.at(0) != "return" {
-                    let v = self.expr(0)?;
-                    self.ret(&v)
-                } else {
-                    self.stmt(false)?
-                }
-                self.jump(&end);
-                self.label(&next);
-                self.eat(",");
-            }
-            self.abort(&e);
-            self.jump(&end);
-            self.label(&end);
-            return Ok(());
+            return self.try_block(tail, lhs);
         }
-        let v = if bytes && self.at(0) == "[" && self.at(1) == "]" {
+        let v = if self.type_name(0) == "std.Default.default" {
+            let ty = lhs
+                .as_ref()
+                .and_then(|name| self.types.get(name))
+                .ok_or("default needs an explicit type")?
+                .clone();
+            let local = format!("{}.{ty}", self.scope);
+            let ty = self.aliases.get(&local).cloned().unwrap_or(ty);
+            let fields = self
+                .records
+                .get(&ty)
+                .ok_or("default needs a known record")?
+                .clone();
+            self.i += 5;
+            self.need("(")?;
+            self.need(")")?;
+            let id = self.rt("obj", &[]);
+            for field in fields.windows(3).filter(|f| f[1].0 == ":") {
+                let v = match field[2].0.as_str() {
+                    "f32" | "f64" => self.rt("float", &["0"]),
+                    "bool" | "u8" | "u16" | "u32" | "u64" | "i32" | "i64" => "0".into(),
+                    "str" => self.lit(""),
+                    "Option" => "-1".into(),
+                    _ => return Err(format!("unknown default for {}", field[2].0)),
+                };
+                self.put(&id, &field[0].0, &v);
+            }
+            id
+        } else if bytes
+            && self.at(0) == "Vec"
+            && self.at(2) == "filled"
+            && self.at(3) == "("
+            && lhs
+                .as_ref()
+                .and_then(|k| self.types.get(k))
+                .is_some_and(|ty| ty.starts_with("Vec<"))
+        {
+            self.i += 4;
+            let args = self.args()?;
+            if args.len() != 2 {
+                return Err("Vec.filled needs a length and a value".into());
+            }
+            self.rt("Vec.filled", &[&args[0], &args[1]])
+        } else if bytes && self.at(0) == "[" && self.at(1) == "]" {
             self.i += 2;
             self.rt("bytes", &["0"])
         } else {
             self.expr(0)?
         };
         if let Some(k) = lhs {
+            let v = if self.u32s.contains(&k) {
+                self.rt("to_u32", &[&v])
+            } else {
+                v
+            };
             self.save(&k, &v)
-        } else if matches!(self.at(0), "=" | "+=" | "-=" | "/=" | "*=" | "|=" | "&=") {
+        } else if matches!(
+            self.at(0),
+            "=" | "+=" | "-=" | "/=" | "*=" | "|=" | "&=" | "^="
+        ) {
             let op = self.take()?;
             let rhs = self.expr(0)?;
             let val = if op == "=" {
                 rhs
-            } else if self.numeric && !matches!(op.as_str(), "|=" | "&=") {
+            } else if !matches!(op.as_str(), "|=" | "&=" | "^=") {
                 self.rt(&op[..1], &[&v, &rhs])
             } else {
                 let instr = match op.as_str() {
-                    "+=" => "add",
-                    "-=" => "sub",
-                    "*=" => "mul",
                     "|=" => "or",
-                    "&=" => "and",
-                    _ => "udiv",
+                    "^=" => "xor",
+                    _ => "and",
                 };
-                self.val(&format!("{instr} i64 {v}, {rhs}"))
+                let a = self.rt("raw", &[&v]);
+                let b = self.rt("raw", &[&rhs]);
+                let raw = self.val(&format!("{instr} i64 {a}, {b}"));
+                self.rt("uint", &[&raw])
             };
             let (m, a, b) = self.store.get(&v).ok_or("assignment target")?.clone();
             if m == "var" {
                 let val = if self.u32s.contains(&a) {
-                    self.val(&format!("and i64 {val}, 4294967295"))
+                    self.rt("to_u32", &[&val])
                 } else {
                     val
                 };
@@ -1381,14 +2735,17 @@ impl P {
         Ok(())
     }
     fn start(&mut self) {
+        self.types.clear();
         self.callbacks.clear();
         self.vars.clear();
+        self.roots.clear();
         self.mutable_args.clear();
         self.u32s.clear();
         self.store.clear();
         self.body.clear();
+        self.exit = self.id();
+        self.deferred.clear();
         self.catch = self.id();
-        self.rt("enter", &[]);
     }
     /// Hoist local storage to function entry, including loop temporaries.
     fn finish(&mut self, k: &str, args: Vec<String>) -> R<()> {
@@ -1401,9 +2758,35 @@ impl P {
         }
         self.jump(&self.catch.clone());
         self.label(&self.catch.clone());
+        self.save(".result", "0");
+        self.jump(&self.exit.clone());
+        self.label(&self.exit.clone());
+        for (flag, body, on_error) in std::mem::take(&mut self.deferred).into_iter().rev() {
+            let mut active = self.load(&flag);
+            if on_error {
+                let err = self.rt("error", &[]);
+                let failed = self.cmp("ne", &err, "0");
+                active = self.val(&format!("and i64 {active}, {failed}"));
+            }
+            let run = self.id();
+            let next = self.id();
+            self.branch(&active, &run, &next);
+            self.label(&run);
+            let error = self.rt("catch", &[]);
+            self.body += &body;
+            self.rt("restore_error", &[&error]);
+            self.jump(&next);
+            self.label(&next);
+        }
         self.write_back();
-        self.rt("leave", &[]);
-        self.emit("ret i64 0");
+        let mut result = self.load(".result");
+        if self.returns.get(k).is_some_and(|ty| ty == "u32") {
+            result = self.rt("to_u32", &[&result]);
+        }
+        if !self.wasm {
+            self.emit("call void @bc_leave()");
+        }
+        self.emit(&format!("ret i64 {result}"));
         self.out += &format!(
             "define i64 @b_{k}({}) {{\n",
             args.iter()
@@ -1411,6 +2794,14 @@ impl P {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        if !self.wasm {
+            let first = self.roots.len();
+            self.out += &format!("call void @bc_enter(i32 {})\n", first + args.len());
+            for (i, key) in args.iter().enumerate() {
+                self.out += &format!("call void @bc_root(i32 {}, i64 %arg_{key})\n", first + i);
+            }
+            self.out += "call void @bc_collect()\n";
+        }
         for v in &self.vars {
             self.out += &format!("%slot_{v} = alloca i64\nstore i64 0, ptr %slot_{v}\n")
         }
@@ -1419,7 +2810,7 @@ impl P {
         Ok(())
     }
     fn module(&mut self) -> R<()> {
-        while self.at(0) != "" {
+        while !self.at(0).is_empty() {
             if self.eat(";") {
                 continue;
             }
@@ -1464,6 +2855,8 @@ impl P {
                         }
                         continue;
                     }
+                    self.eat("priv");
+                    self.eat("pub");
                     let k = self.take()?;
                     self.need(":")?;
                     let bytes = self.at(0) == "Vec" && self.at(2) == "u8";
@@ -1485,10 +2878,6 @@ impl P {
             }
             self.eat("pub");
             self.need("fn")?;
-            self.numeric = self.t.iter().any(|(s, _)| {
-                matches!(s.as_str(), "f32" | "f64")
-                    || s.starts_with(|c: char| c.is_ascii_digit()) && s.contains('.')
-            });
             let name = self.take()?;
             self.need("(")?;
             let mut args = vec![];
@@ -1503,15 +2892,17 @@ impl P {
                 } else {
                     self.save(&k, &format!("%arg_{k}"))
                 }
+                let ty = self.type_name(1);
+                self.types.insert(k.clone(), ty);
                 if self.at(1) == "u32" {
                     self.u32s.insert(k.clone());
                 }
                 self.need(":")?;
                 if self.eat("|") {
-                    self.need("u64")?;
+                    self.ty()?;
                     self.need("|")?;
                     self.need("->")?;
-                    self.need("Ordering")?;
+                    self.ty()?;
                     self.callbacks.insert(k.clone());
                 } else {
                     self.ty()?;
@@ -1519,12 +2910,29 @@ impl P {
                 args.push(k);
                 self.eat(",");
             }
+            for (variable, key) in self.layer_states.get(&name).cloned().unwrap_or_default() {
+                let id = self.lit(&key);
+                let state = self.rt("layer_get", &[&id]);
+                self.save(&variable, &state);
+            }
             let value = self.eat("->");
             if value {
                 self.ty()?
             }
-            while self.eat("needs") || self.eat("fails") {
+            while self.eat("needs") || self.eat("fails") || self.eat("from") {
                 self.skip("{", "}")?
+            }
+            while self.eat("requires") {
+                let line = self.t[self.i - 1].1;
+                let cond = self.expr(0)?;
+                let ok = self.id();
+                let bad = self.id();
+                self.branch(&cond, &ok, &bad);
+                self.label(&bad);
+                let reason = self.lit(&format!("precondition failed at line {line}"));
+                self.rt("fatal", &[&reason]);
+                self.emit("unreachable");
+                self.label(&ok);
             }
             self.block(value)?;
             self.finish(&name, args)?;
@@ -1533,11 +2941,13 @@ impl P {
     }
 }
 mod closure;
+mod layer;
 mod project;
 mod schema;
 mod service;
 mod shared;
 mod sort;
+mod wasm;
 fn build() -> R<()> {
     let mut p = P::default();
     p.enums.insert("Ordering".into());
@@ -1545,7 +2955,7 @@ fn build() -> R<()> {
 
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" {
-        println!("bloodc <file-or-directory> [--entry namespace.main | --driver file.blood | --lib fn1,fn2 | --shared export1,export2 | --test filter] [--static] [--check]");
+        println!("bloodc <file-or-directory> [--entry namespace.main | --driver file.blood | --lib fn1,fn2 | --shared export1,export2 | --test filter] [--native host.o | --object] [--static] [--wasm] [--check]");
         return Ok(());
     }
     let mut modes = 0;
@@ -1559,7 +2969,16 @@ fn build() -> R<()> {
                     return Err("missing argument".into());
                 }
             }
-            "--static" | "--check" => (),
+            "--native" => {
+                i += 1;
+                if !args.get(i).is_some_and(|s| {
+                    !s.starts_with('-') && s.ends_with(".o") && Path::new(s).is_file()
+                }) {
+                    return Err("--native expects a trusted .o file".into());
+                }
+            }
+            "--static" | "--check" | "--object" => (),
+            "--wasm" => p.wasm = true,
             flag => return Err(format!("unknown flag {flag}")),
         }
         i += 1;
@@ -1574,8 +2993,11 @@ fn build() -> R<()> {
         .windows(2)
         .find(|w| w[0] == "--test")
         .map(|w| w[1].clone());
-    project::compile(&mut p, Path::new(dir), extra)?;
     let shared = args.iter().any(|s| s == "--shared");
+    if p.wasm && !shared {
+        return Err("--wasm requires --shared".into());
+    }
+    project::compile(&mut p, Path::new(dir), extra)?;
     let libmode = shared || args.iter().any(|s| s == "--lib");
     if shared && args.iter().any(|s| s == "--static") {
         return Err("static and shared conflict".into());
@@ -1605,9 +3027,30 @@ fn build() -> R<()> {
         return Err("missing main".into());
     }
     let mut ir = format!(
-        "declare i64 @rt(ptr, i64, i64, i64)\ndeclare i32 @blood_exit(i64)\n{}{}\n",
+        "declare i64 @rt(ptr, i64, i64, i64)\ndeclare i64 @bc_spawn(ptr,i64)\ndeclare void @bc_enter(i32)\ndeclare void @bc_leave()\ndeclare void @bc_root(i32,i64)\ndeclare void @bc_collect()\ndeclare i32 @blood_exit(i64)\n{}{}\n",
         p.globals, p.out
     );
+    if !p.imports.is_empty() {
+        if p.wasm {
+            return Err("native hosts cannot be linked into WebAssembly".into());
+        }
+        ir+="declare ptr @bc_strings(i64,i32)\ndeclare void @bc_free_strings(ptr,i32)\ndeclare i64 @bc_string_result(ptr)\ndeclare ptr @bc_buffer(i64)\ndeclare void @bc_release(ptr,i64,i64)\ndeclare i64 @bc_host_result(i64)\n";
+        for decl in &p.imports {
+            ir += decl;
+        }
+        if !args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--native" | "--check" | "--object"))
+            && (shared || !libmode)
+        {
+            return Err(
+                "missing native services: link their trusted implementation with --native host.o"
+                    .into(),
+            );
+        }
+    }
+    ir += &p.route_dispatch()?;
+    ir += &p.env_dispatch();
     ir += &p.dispatch();
     if !libmode {
         ir+="define i32 @main() {\n%r = call i64 @b_main()\n%exit = call i32 @blood_exit(i64 %r)\nret i32 %exit\n}\n";
@@ -1617,6 +3060,10 @@ fn build() -> R<()> {
         ir += shared::DECL;
         ir += &p.bridges;
     }
+    if p.wasm {
+        let names = &args.windows(2).find(|a| a[0] == "--shared").unwrap()[1];
+        return wasm::build(&ir, names, args.iter().any(|s| s == "--check"));
+    }
     if args.iter().any(|s| s == "--check") {
         llvm::verify(&ir)?;
         println!("{} symbols checked", p.functions.len());
@@ -1625,7 +3072,7 @@ fn build() -> R<()> {
     fs::create_dir_all("target").map_err(|e| e.to_string())?;
     fs::write("target/program.ll", &ir).map_err(|e| e.to_string())?;
     llvm::object(&ir)?;
-    if libmode && !shared {
+    if libmode && !shared || args.iter().any(|a| a == "--object") {
         println!("{} symbols -> target/program.o", p.functions.len());
         return Ok(());
     }
@@ -1665,16 +3112,12 @@ fn build() -> R<()> {
     if cfg!(target_os = "macos") {
         linker.args(["-framework", "CoreFoundation", "-liconv"]);
     }
+    linker.arg("target/program.o");
+    for pair in args.windows(2).filter(|p| p[0] == "--native") {
+        linker.arg(&pair[1]);
+    }
     let status = linker
-        .args([
-            "target/program.o",
-            lib,
-            "-ldl",
-            "-lpthread",
-            "-lm",
-            "-o",
-            bin,
-        ])
+        .args([lib, "-ldl", "-lpthread", "-lm", "-o", bin])
         .status()
         .map_err(|e| e.to_string())?;
     if !status.success() {
@@ -1759,12 +3202,16 @@ fn decode_segment(s: &str) -> R<String> {
                 for unit in ch.encode_utf16(&mut [0; 2]) {
                     escaped += &format!("\\u{unit:04x}");
                 }
+            } else if t == '0' {
+                escaped.push_str("\\u0000");
             } else if t == 'x' {
                 escaped.push_str("\\u00");
             } else {
                 escaped.push(c);
                 escaped.push(t)
             }
+        } else if c.is_control() {
+            escaped += &format!("\\u{:04x}", c as u32);
         } else {
             escaped.push(c)
         }

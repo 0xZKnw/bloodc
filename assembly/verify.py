@@ -79,7 +79,10 @@ with tempfile.TemporaryDirectory() as tmp:
             item = layer.getmember("server")
             assert (item.uid, item.gid) == (4000000, 3000000)
     os.link(binary, root / "twin")
-    os.setxattr(binary, "user.proof", b"a\0b")
+    if sys.platform == "darwin":
+        subprocess.run(["/usr/bin/xattr", "-wx", "user.proof", "610062", binary], check=True)
+    else:
+        os.setxattr(binary, "user.proof", b"a\0b")
     long_link = "dir/" * 60 + "end"
     (root / "longlink").symlink_to(long_link)
     (root / ".hidden").write_text("hidden")

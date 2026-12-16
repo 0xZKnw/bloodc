@@ -3,18 +3,32 @@
 use super::*;
 impl P {
     pub fn closure(&mut self) -> R<String> {
+        self.eat("mut");
         let arg = self.take()?;
         self.need(":")?;
-        self.need("u64")?;
+        self.ty()?;
         self.need("|")?;
-        self.need("->")?;
-        self.need("Ordering")?;
+        if self.eat("->") {
+            self.ty()?;
+        }
+        self.captured_block(arg)
+    }
+    pub fn captured_block(&mut self, arg: String) -> R<String> {
         let start = self.i;
         self.skip("{", "}")?;
         let captures: Vec<_> = self
             .vars
             .iter()
-            .filter(|v| **v != arg && self.t[start..self.i].iter().any(|(t, _)| t == *v))
+            .filter(|v| {
+                **v != arg
+                    && self.t[start..self.i].iter().any(|(t, _)| {
+                        t == *v
+                            || t.starts_with('"')
+                                && t.contains('$')
+                                && t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                    .any(|word| word == *v)
+                    })
+            })
             .cloned()
             .collect();
         self.i = start;
@@ -30,9 +44,13 @@ impl P {
         let mut outer = P::default();
         macro_rules! swap_locals {
             () => {{
+                std::mem::swap(&mut outer.types, &mut self.types);
                 std::mem::swap(&mut outer.body, &mut self.body);
+                std::mem::swap(&mut outer.roots, &mut self.roots);
                 std::mem::swap(&mut outer.vars, &mut self.vars);
                 std::mem::swap(&mut outer.store, &mut self.store);
+                std::mem::swap(&mut outer.exit, &mut self.exit);
+                std::mem::swap(&mut outer.deferred, &mut self.deferred);
                 std::mem::swap(&mut outer.catch, &mut self.catch);
                 std::mem::swap(&mut outer.loops, &mut self.loops);
                 std::mem::swap(&mut outer.mutable_args, &mut self.mutable_args);
@@ -46,6 +64,9 @@ impl P {
         for (idx, key) in captures.iter().enumerate() {
             let value = self.rt("index", &["%arg_env", &(idx + 1).to_string()]);
             self.save(key, &value);
+            if let Some(ty) = outer.types.get(key) {
+                self.types.insert(key.clone(), ty.clone());
+            }
             if outer.u32s.contains(key) {
                 self.u32s.insert(key.clone());
             }
