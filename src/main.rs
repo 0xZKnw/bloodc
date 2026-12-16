@@ -299,9 +299,13 @@ impl P {
         let i = *self.roots.entry(name.to_owned()).or_insert(n);
         self.emit(&format!("call void @bc_root(i32 {i}, i64 {v})"));
     }
-    fn val(&mut self, s: &str) -> String {
+    fn unrooted(&mut self, s: &str) -> String {
         let v = format!("%{}", self.id());
         self.emit(&format!("{v} = {s}"));
+        v
+    }
+    fn val(&mut self, s: &str) -> String {
+        let v = self.unrooted(s);
         if s.starts_with("call i64 ") || s.starts_with("load i64 ") {
             self.root(&v, &v);
         }
@@ -350,10 +354,17 @@ impl P {
         );
         let mut args = ["-1"; 3];
         args[..a.len()].copy_from_slice(a);
-        let result = self.val(&format!(
+        let call = format!(
             "call i64 @rt(ptr @{g}, i64 {}, i64 {}, i64 {})",
             args[0], args[1], args[2]
-        ));
+        );
+        // These opcodes return scalar bits, never a reference into the arena.
+        // In particular, raw u64 bits can look like an unrelated object ID.
+        let result = match op {
+            "eq" | "<" | ">" | "<=" | ">=" | "is_some" | "is_none" | "raw" | "to_u8" | "to_u16"
+            | "to_u32" | "len" => self.unrooted(&call),
+            _ => self.val(&call),
+        };
         if op == "index" {
             if let Some(ty) = self
                 .types
@@ -380,8 +391,8 @@ impl P {
         self.rt(&format!(":{s}"), &[&s.len().to_string()])
     }
     fn field(&mut self, x: &str, k: &str) -> String {
-        let key = self.lit(k);
-        let v = self.rt("get", &[x, &key]);
+        // Field names are compiler-generated identifiers, unlike arbitrary map keys.
+        let v = self.rt(&format!("get.{k}"), &[x]);
         if let Some(fields) = self.types.get(x).and_then(|ty| self.records.get(ty)) {
             if let Some(i) = fields.windows(2).position(|w| w[0].0 == k && w[1].0 == ":") {
                 let mut end = i + 3;
@@ -407,12 +418,12 @@ impl P {
                 }
             }
         }
-        self.store.insert(v.clone(), ("set".into(), x.into(), key));
+        self.store
+            .insert(v.clone(), (format!("set.{k}"), x.into(), "-1".into()));
         v
     }
     fn put(&mut self, x: &str, k: &str, v: &str) {
-        let key = self.lit(k);
-        self.rt("set", &[x, &key, v]);
+        self.rt(&format!("set.{k}"), &[x, "-1", v]);
     }
     fn cmp(&mut self, op: &str, a: &str, b: &str) -> String {
         let v = self.val(&format!("icmp {op} i64 {a}, {b}"));

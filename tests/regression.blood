@@ -81,6 +81,12 @@ pub fn main() -> u8 {
     stack.frames.clear()
     stack.frames.push(Frame { value: 12345 })
     assert stack.frames[0].value == 12345 && stack.buckets[2] == -1i32
+    stack.frames[0].value += 5
+    assert stack.frames[0].value == 12350
+    let field = Frame { value: 7 }
+    field.value = -23
+    assert field.value == -23
+    assert stack.frames[0].value == 12350
     let builder = std.text.with_capacity(2)
     builder.push_byte(65u8)
     assert builder == "A"

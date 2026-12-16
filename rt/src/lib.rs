@@ -125,12 +125,23 @@ fn obj() -> V {
 fn set(a: V, k: &str, v: V) -> V {
     access(a, |o| {
         if let Obj::M(m) = o {
-            m.insert(k.into(), v);
+            if let Some(slot) = m.get_mut(k) {
+                *slot = v;
+            } else {
+                m.insert(k.into(), v);
+            }
         } else {
             panic!("{k}")
         }
     });
     a
+}
+fn field(a: V, k: &str) -> V {
+    if k == "items" && a >= H && a != NONE && access(a, |o| matches!(o, Obj::B(_) | Obj::L(_))) {
+        a
+    } else {
+        get(a, k)
+    }
 }
 fn get(a: V, k: &str) -> V {
     if a < H || a == NONE {
@@ -354,7 +365,56 @@ fn raise(e: V) -> V {
 fn malformed_number() -> V {
     raise(set(obj(), "@tag", string("std.Malformed")))
 }
+// Keep common operators out of the platform and library dispatch paths.
 fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
+    let yes = |x: bool| x as V;
+    Ok(match op {
+        "index" | "byte" => access(a, |o| match o {
+            Obj::L(l) => l[b as usize],
+            Obj::B(v) => v[b as usize] as V,
+            Obj::S(s) => s.as_bytes()[b as usize] as V,
+            _ => panic!(),
+        }),
+        "ref" => new(Obj::Cell(a)),
+        "deref" => access(a, |o| {
+            if let Obj::Cell(x) = o {
+                *x
+            } else {
+                panic!("mut argument")
+            }
+        }),
+        "update" if access(a, |o| matches!(o, Obj::Cell(_))) => {
+            access(a, |o| *o = Obj::Cell(b));
+            0
+        }
+        "to_u64" => int(integer(a).map_or_else(|| number(a) as u64, |x| x as u64) as i128),
+        "to_u32" => integer(a).map_or_else(|| number(a) as u32, |x| x as u32) as V,
+        "to_u8" => integer(a).map_or_else(|| number(a) as u8, |x| x as u8) as V,
+        "length" => {
+            if access(a, |o| matches!(o, Obj::M(_))) {
+                get(a, "len")
+            } else {
+                len(a)
+            }
+        }
+        "is_none" => yes(a == NONE),
+        "is_some" => yes(a != NONE),
+        "len" => len(a),
+        "push" => {
+            push(a, b);
+            a
+        }
+        "uint" => int(a as i128),
+        "raw" => bits(a),
+        "+" | "-" | "*" | "/" | "%" | "<" | ">" | "<=" | ">=" => numeric::arithmetic(op, a, b)?,
+        "eq" => yes(equal(a, b)),
+        "error" => with(|s| s.error),
+        "obj" | "Map.new" | "Set.new" => obj(),
+        _ => return library_call(op, a, b, c),
+    })
+}
+
+fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
     let t = || text(a);
     let u = || text(b);
     let yes = |x: bool| x as V;
@@ -707,8 +767,6 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             };
             int((value & (u64::MAX >> (64 - c))) as i128)
         }
-        "uint" => int(a as i128),
-        "raw" => bits(a),
 
         "read_record" | "write_record" => wire::convert(a, b, op == "read_record")?,
         "std.sys.temp_dir" => string(env::temp_dir().to_string_lossy()),
@@ -845,18 +903,6 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "mutex_enter" => shared::acquire(a)?,
         #[cfg(unix)]
         "mutex_leave" => shared::release(a, b)?,
-        "ref" => new(Obj::Cell(a)),
-        "deref" => access(a, |o| {
-            if let Obj::Cell(x) = o {
-                *x
-            } else {
-                panic!("mut argument")
-            }
-        }),
-        "update" if access(a, |o| matches!(o, Obj::Cell(_))) => {
-            access(a, |o| *o = Obj::Cell(b));
-            0
-        }
         "repeat" => list(vec![a; b as usize]),
         "to_bits" => (number(a) as f32).to_bits() as V,
         "std.f32.from_bits" => new(Obj::F(f32::from_bits(a as u32) as f64)),
@@ -865,9 +911,6 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "float" => new(Obj::F(f64::from_bits(a))),
         "to_f64" => new(Obj::F(number(a))),
         "to_f32" => new(Obj::F(number(a) as f32 as f64)),
-        "to_u64" => int(integer(a).map_or_else(|| number(a) as u64, |x| x as u64) as i128),
-        "to_u32" => integer(a).map_or_else(|| number(a) as u32, |x| x as u32) as V,
-        "to_u8" => integer(a).map_or_else(|| number(a) as u8, |x| x as u8) as V,
         "neg" => integer(a).map_or_else(|| new(Obj::F(-number(a))), |i| int(-i)),
         "log2" => new(Obj::F(number(a).log2())),
         "abs" => integer(a).map_or_else(|| new(Obj::F(number(a).abs())), |x| int(x.abs())),
@@ -1026,7 +1069,6 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "is_finite" | "std.f64.is_finite" => yes(number(a).is_finite()),
         "std.f32.sin" | "std.f64.sin" => new(Obj::F(number(a).sin())),
         "std.f64.exp" => new(Obj::F(number(a).exp())),
-        "+" | "-" | "*" | "/" | "%" | "<" | ">" | "<=" | ">=" => numeric::arithmetic(op, a, b)?,
         "bounds" => list(vec![a, b]),
         "std.text.find_byte_in"
         | "std.bytes.find"
@@ -1065,7 +1107,6 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             }
             0
         }
-        "error" => with(|s| s.error),
         "catch" => with(|s| std::mem::take(&mut s.error)),
         "fail" => raise(a),
         "execute_plan" => raise(set(
@@ -1073,7 +1114,6 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             "why",
             string("unsupported: only local tagged scratch builds"),
         )),
-        "obj" | "Map.new" | "Set.new" => obj(),
         "list" => list(vec![]),
         "std.bytes.Bytes.with_capacity" => new(Obj::B(vec![])),
         "bytes" | "std.bytes.Bytes.zeroed" => new(Obj::B(vec![0; a as usize])),
@@ -1142,27 +1182,13 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
             new(Obj::B(buf))
         }
-        "get"
-            if u() == "items"
-                && a >= H
-                && a != NONE
-                && access(a, |o| matches!(o, Obj::B(_) | Obj::L(_))) =>
-        {
-            a
-        }
-        "get" => get(a, &u()),
+        "get" => field(a, &u()),
         "set" if b < H => call("assign", a, b, c)?,
         "std.json.format_pretty" => string(serde_json::to_string_pretty(&serde_json::from_str::<
             serde_json::Value,
         >(&t())?)?),
         "add" | "set" => set(a, &u(), c),
         "range" => list((a..b).collect()),
-        "index" | "byte" => access(a, |o| match o {
-            Obj::L(l) => l[b as usize],
-            Obj::B(v) => v[b as usize] as V,
-            Obj::S(s) => s.as_bytes()[b as usize] as V,
-            _ => panic!(),
-        }),
         "assign" => {
             access(a, |o| match o {
                 Obj::L(l) => l[b as usize] = c,
@@ -1223,15 +1249,6 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             })?;
             n as V
         }
-        "length" => {
-            if access(a, |o| matches!(o, Obj::M(_))) {
-                get(a, "len")
-            } else {
-                len(a)
-            }
-        }
-        "is_none" => yes(a == NONE),
-        "is_some" => yes(a != NONE),
         #[cfg(unix)]
         "elapsed_ns" | "elapsed_ms" => {
             call("std.sys.Clock.now", NONE, NONE, NONE)?.saturating_sub(a)
@@ -1265,11 +1282,6 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             .map_err(io::Error::other)?
             .as_nanos() as V,
         "std.sys.Env.arg" => env::args().nth(a as usize + 1).map(string).unwrap_or(NONE),
-        "len" => len(a),
-        "push" => {
-            push(a, b);
-            a
-        }
         "push_str" | "push_bytes" => {
             let v = bytes(b);
             access(a, |o| {
@@ -1363,7 +1375,6 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             .map(|(x, y)| set(set(obj(), "before", string(x)), "after", string(y)))
             .unwrap_or(NONE),
         "concat" => string(t() + &u()),
-        "eq" => yes(equal(a, b)),
         "std.bytes.eq" => yes(bytes(a) == bytes(b)),
         "std.text.strip_prefix" => t().strip_prefix(&u()).map(string).unwrap_or(NONE),
         "std.text.strip_suffix" => t().strip_suffix(&u()).map(string).unwrap_or(NONE),
@@ -1909,7 +1920,7 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
 }
 
 /// # Safety
-/// p points to a NUL-terminated opcode or a colon followed by a valid
+/// p points to a NUL-terminated UTF-8 opcode or a colon followed by a valid
 /// UTF-8 literal of exactly a bytes, as emitted by the compiler.
 #[no_mangle]
 pub unsafe extern "C" fn rt(p: *const i8, a: V, b: V, c: V) -> V {
@@ -1919,7 +1930,18 @@ pub unsafe extern "C" fn rt(p: *const i8, a: V, b: V, c: V) -> V {
             std::str::from_utf8(std::slice::from_raw_parts(p.add(1).cast(), a as usize)).unwrap(),
         );
     }
-    let op = CStr::from_ptr(p.cast()).to_str().unwrap();
+    // SAFETY: the compiler encodes its &str opcodes byte-for-byte in an
+    // immutable LLVM constant. No user-provided data is parsed as an opcode.
+    let bytes = CStr::from_ptr(p.cast()).to_bytes();
+    debug_assert!(std::str::from_utf8(bytes).is_ok());
+    let op = std::str::from_utf8_unchecked(bytes);
+    // Static field names live in the IR. Dynamic map keys still use get/set.
+    if let Some(key) = op.strip_prefix("get.") {
+        return field(a, key);
+    }
+    if let Some(key) = op.strip_prefix("set.") {
+        return set(a, key, c);
+    }
     call(op, a, b, c).unwrap_or_else(|e| {
         use io::ErrorKind::*;
         #[cfg(unix)]
@@ -2053,4 +2075,27 @@ fn slice_respects_utf8_boundaries_and_retains_its_own_bytes() {
         bytes(call("slice", list(vec![1, 2, 3]), 1, 3).unwrap()),
         [2, 3]
     );
+}
+
+#[test]
+fn static_fields_agree_with_dynamic_keys_without_allocating_temporary_objects() {
+    fn invoke(op: &CStr, a: V, b: V, c: V) -> V {
+        assert!(op.to_str().is_ok() && !op.to_bytes().starts_with(b":"));
+        // SAFETY: op is a terminated UTF-8 opcode and the test uses live values.
+        unsafe { rt(op.as_ptr(), a, b, c) }
+    }
+    let record = obj();
+    let key = string("value");
+    let payload = string("content");
+    let count = with(|s| s.objs.len() - s.roots.free.len());
+    assert_eq!(invoke(c"get.value", record, NONE, NONE), NONE);
+    assert_eq!(invoke(c"set.value", record, NONE, payload), record);
+    assert_eq!(call("get", record, key, NONE).unwrap(), payload);
+    call("set", record, key, 0).unwrap();
+    assert_eq!(invoke(c"get.value", record, NONE, NONE), 0);
+    assert_eq!(with(|s| s.objs.len() - s.roots.free.len()), count);
+    for seq in [list(vec![1]), new(Obj::B(vec![2]))] {
+        assert_eq!(invoke(c"get.items", seq, NONE, NONE), seq);
+    }
+    assert_eq!(invoke(c"get.items", record, NONE, NONE), NONE);
 }

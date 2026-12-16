@@ -23,3 +23,20 @@ Utiliser la racine temporaire comme HOME avec `PATH=/usr/bin:/bin` et `CI=1`. Ch
 2. Sur Cloudflare après ce changement, 351 échantillons sur 393 impliquaient encore le clonage par `text`. La découpe emprunte maintenant la chaîne et ne copie que la plage demandée, avec vérification des bornes UTF-8. Les temps plus courts et le contrôle de sortie justifient de conserver les deux changements. Un essai AWS isolé a pris 12,993 s après les deux changements. Les scénarios AWS et Cloudflare ne sont pas directement comparables.
 
 Les quatre versions ont produit un `thermite.lock` valide de 367 octets. À chemin fixe, tous les champs JSON sont égaux, y compris les deux empreintes du plugin et du catalogue, après exclusion du seul identifiant aléatoire du projet dont le format a été vérifié. Les tests de fond et les variations de charge ont pu affecter les durées. Cet échantillon ne mesure ni le débit global du compilateur ni un gain garanti pour tous les plugins.
+
+## 16 décembre 2026, accès aux champs et opérations courantes
+
+Base `c2567fd`, même machine, mêmes outils et même projet Cloudflare que ci-dessus. Deux cas du comparateur amont, `plugintest/life aws --only iam.Policy` et `plugintest/life aws --only cloudwatch.LogGroup`, dépassaient son délai de 300 s par commande. Les tests emploient les services simulés de Thermite. Sur la commande CloudWatch, un échantillonnage de la pile du processus actif a relevé 650 passages dans la sélection des opérations du runtime et 638 dans le ramasse-miettes sur 3 564 échantillons. Le code LLVM construisait une chaîne temporaire pour chaque lecture et écriture de champ.
+
+Chaque ligne rapporte quatre lancements de `thermite lock` dans l’ordre A, B, B, A avec un projet recréé au même chemin. Les valeurs sont en secondes. Les contrôles comparent le JSON hors identifiant de projet, empreintes comprises.
+
+| Essai | A avant | B après | B après | A avant | Décision |
+|---|---:|---:|---:|---:|---|
+| Champs statiques au lieu de clés temporaires | 4,705 | 3,924 | 3,640 | 4,691 | Retenu |
+| Séparation des opérations courantes du reste de la bibliothèque | 3,651 | 3,146 | 2,839 | 3,998 | Retenu |
+| Compilation de ce même IR avec Clang -O2 | 3,761 | 3,795 | 3,457 | 3,302 | Écart non concluant, option écartée |
+| Enregistrement des références et lecture des codes d’opération | 3,248 | 3,206 | 2,876 | 3,464 | Retenu |
+
+Le dernier essai est parti d’un second profil de CloudWatch. Sur 2 026 échantillons, 212 concernaient la validation UTF-8 et 163 l’enregistrement des racines du ramasse-miettes. Le compilateur produit lui-même les codes d’opération à partir de chaînes Rust et les encode octet par octet comme constantes LLVM. Le runtime vérifie cet invariant en mode debug. Le compilateur omet les racines des résultats garantis scalaires. La lecture des données et des clés dynamiques reste distincte. Un test Rust compare les accès statiques et dynamiques et contrôle que la taille occupée dans l’arène reste inchangée. Les tests Blood vérifient également la mutation d’un champ dans une collection.
+
+Les sorties comparées sont égales après normalisation dans les quatre essais. Les deux variantes intermédiaires ne suffisent pas à établir le respect du délai AWS. Les variations de charge pendant les tests de fond rendent les chiffres de lignes différentes peu comparables. Les deux modifications du dernier essai ont été évaluées ensemble.
