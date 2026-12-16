@@ -238,11 +238,13 @@ std.os.args
 std.os.close_quiet
 std.os.fchmod
 std.os.fcntl_nonblocking
+std.os.into_raw
 std.os.linux
 std.os.lstat
 std.os.macos
 std.os.mkdir
 std.os.open
+std.os.rmdir
 std.os.target_os
 std.os.temp_dir
 std.os.temp_name
@@ -404,6 +406,7 @@ std.text.show
 std.text.split
 std.text.split_whitespace
 std.text.strip_prefix
+std.text.strip_suffix
 std.text.to_bytes
 std.text.trim
 std.text.upper

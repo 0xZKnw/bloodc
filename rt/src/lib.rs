@@ -1266,6 +1266,7 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "eq" => yes(equal(a, b)),
         "std.bytes.eq" => yes(bytes(a) == bytes(b)),
         "std.text.strip_prefix" => t().strip_prefix(&u()).map(string).unwrap_or(NONE),
+        "std.text.strip_suffix" => t().strip_suffix(&u()).map(string).unwrap_or(NONE),
         "std.utf16.utf8_to_utf16" => list(t().encode_utf16().map(V::from).collect()),
         "std.text.to_bytes" => new(Obj::B(bytes(a))),
         "std.text.decimal_len" => t().len() as V,
@@ -1514,6 +1515,20 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         }
         #[cfg(unix)]
         "std.os.EAGAIN" => libc::EAGAIN as V,
+        #[cfg(unix)]
+        "std.os.EIO" => libc::EIO as V,
+        #[cfg(unix)]
+        "std.os.rmdir" => {
+            fs::remove_dir(t())?;
+            0
+        }
+        #[cfg(unix)]
+        "std.os.into_raw" => {
+            use std::os::fd::IntoRawFd;
+            with(|s| s.files.remove(&a))
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?
+                .into_raw_fd() as V
+        }
         "std.sys.Fs.sync" => {
             with(|s| s.files.get(&a).ok_or(io::ErrorKind::NotFound)?.sync_all())?;
             0
@@ -1660,13 +1675,19 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         #[cfg(unix)]
         "std.os.O_EXCL" => libc::O_EXCL as V,
         #[cfg(unix)]
-        "std.os.open" if b == (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) as V => {
+        "std.os.open" => {
             use std::os::unix::fs::OpenOptionsExt;
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(c as u32)
-                .open(t())?;
+            let file = if b == libc::O_RDONLY as V || b == (libc::O_RDONLY | libc::O_CLOEXEC) as V {
+                fs::File::open(t())?
+            } else if b == (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) as V {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(c as u32)
+                    .open(t())?
+            } else {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            };
             let id = obj();
             with(|s| s.files.insert(id, file));
             id
@@ -1736,12 +1757,22 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         }
         "std.sys.Fs.write_all" | "std.os.write_all" => {
             let data = bytes(b);
-            with(|s| s.files.get_mut(&a).unwrap().write_all(&data))?;
+            with(|s| {
+                s.files
+                    .get_mut(&a)
+                    .ok_or(io::ErrorKind::NotFound)?
+                    .write_all(&data)
+            })?;
             0
         }
         "std.sys.Fs.read_some" => {
             let mut v = vec![0; 262144];
-            let n = with(|s| s.files.get_mut(&a).unwrap().read(&mut v))?;
+            let n = with(|s| {
+                s.files
+                    .get_mut(&a)
+                    .ok_or(io::ErrorKind::NotFound)?
+                    .read(&mut v)
+            })?;
             v.truncate(n);
             access(b, |o| *o = Obj::B(v));
             n as V
@@ -1852,3 +1883,52 @@ pub extern "C" fn blood_exit(code: V) -> i32 {
 }
 
 mod bridge;
+
+#[test]
+#[cfg(unix)]
+fn file_ownership_and_stale_handles() {
+    let path = string("/dev/null");
+    let handle = call("std.os.open", path, libc::O_RDONLY as V, 0).unwrap();
+    let raw = call("std.os.into_raw", handle, 0, 0).unwrap();
+    call("std.sys.close_raw", raw, 0, 0).unwrap();
+    assert_eq!(
+        call("std.os.into_raw", handle, 0, 0)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EBADF)
+    );
+    assert_eq!(
+        call("std.os.open", path, u64::MAX, 0)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EINVAL)
+    );
+    let buf = new(Obj::B(vec![42]));
+    for op in [
+        "std.sys.Fs.read_some",
+        "std.sys.Fs.write_all",
+        "std.os.write_all",
+    ] {
+        assert_eq!(
+            call(op, handle, buf, 0).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+    assert_eq!(bytes(buf), [42]);
+}
+
+#[test]
+#[cfg(unix)]
+fn rmdir_keeps_nonempty_directory() {
+    let base = string(env::temp_dir().to_string_lossy());
+    let dir = call("std.os.temp_dir", base, string("bloodc-rmdir"), 0).unwrap();
+    let path = Path::new(&text(dir)).join("file");
+    fs::write(&path, "value").unwrap();
+    assert_eq!(
+        call("std.os.rmdir", dir, 0, 0).unwrap_err().kind(),
+        io::ErrorKind::DirectoryNotEmpty
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "value");
+    fs::remove_file(path).unwrap();
+    call("std.os.rmdir", dir, 0, 0).unwrap();
+}

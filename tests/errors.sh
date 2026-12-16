@@ -42,3 +42,11 @@ EOF_TEST
 ./target/program
 "$tool" "$tmp/input.blood" --test 'propagated error'
 if ./target/program; then echo 'uncaught test failure returned success'; exit 1; fi
+reject 'struct S{n:u8} fn main()->u8{let s=S{bad:1} 0}' 'S.bad: unknown field'
+reject 'struct S{n:u8} fn main()->u8{let s=S{n:1,n:2} 0}' 'duplicate field S.n'
+reject 'struct S{n:u8,n:str} fn main()->u8{let s=S{} 0}' 'duplicate field S.n'
+reject 'struct S{n:u8} fn main()->u8{let s=S{n:true} 0}' 'S.n: expected u8, found bool'
+reject 'struct S{n:u8} fn main()->u8{let s=S{n} 0}' 'unknown variable n'
+reject 'fn main()->u8{if 1 {return 1} 0}' 'expected bool, found integer'
+reject 'fn main()->u8{while "no" {} 0}' 'expected bool, found str'
+reject 'fn main()->u8{assert 1; 0}' 'expected bool, found integer'

@@ -36,7 +36,7 @@ jobs:
         with:
           bun-version: 1.4.4
       - name: Install Rust and Wasm target
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt,llvm-tools-preview --target wasm32-unknown-unknown
       - name: Check compiler and runtime
         run: |
           cargo fmt --check

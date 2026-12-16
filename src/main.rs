@@ -104,6 +104,8 @@ struct P {
     mut_signatures: HashMap<String, Vec<bool>>,
     mut_calls: Vec<(String, Vec<bool>, usize)>,
     frame: semantics::Frame,
+    record_defs: HashMap<String, HashMap<String, Option<Scalar>>>,
+    initializers: Vec<semantics::Initializer>,
     param_types: HashMap<String, Vec<Option<Scalar>>>,
     typed_calls: Vec<(String, Vec<Option<Value>>, usize)>,
     u32s: BTreeSet<String>,
@@ -977,7 +979,7 @@ impl P {
                 a
             }
             "if" => {
-                let c = self.expr(0)?;
+                let c = self.condition()?;
                 let y = self.id();
                 let n = self.id();
                 let end = self.id();
@@ -1295,6 +1297,7 @@ impl P {
                 } else if matches!(
                     k.as_str(),
                     "std.os.EAGAIN"
+                        | "std.os.EIO"
                         | "std.os.EINTR"
                         | "std.os.O_RDONLY"
                         | "std.os.O_CLOEXEC"
@@ -1492,7 +1495,12 @@ impl P {
             _ if (!self.vars.contains(&z) || self.t[self.i - 1].1 == self.t[self.i].1)
                 && self.eat("(") =>
             {
-                if matches!(z.as_str(), "attributes" | "execute_plan") {
+                // These adapters belong to the Linux assembly workspace alone.
+                if self.scope == "assembly"
+                    && self.records.contains_key("Build")
+                    && self.services.contains_key("LinuxBuild.uid")
+                    && matches!(z.as_str(), "attributes" | "execute_plan")
+                {
                     let a = self.args()?;
                     if a.len() > 3 {
                         return Err("runtime arguments".into());
@@ -1524,12 +1532,26 @@ impl P {
                         self.need("}")?;
                         break;
                     }
+                    let line = self.t[self.i].1;
                     let k = self.take()?;
-                    let v = if self.eat(":") {
+                    if assigned.iter().any(|(key, _)| key == &k) {
+                        return Err(format!("duplicate field {z}.{k}"));
+                    }
+                    let explicit = self.eat(":");
+                    let start = if explicit { self.i } else { self.i - 1 };
+                    let v = if explicit {
                         self.expr(0)?
+                    } else if self.vars.contains(&k) || self.constants.contains(&k) {
+                        self.var(&k)
                     } else {
-                        self.load(&k)
+                        return Err(format!("unknown variable {k}"));
                     };
+                    self.initializers.push(semantics::Initializer {
+                        record: z.clone(),
+                        field: k.clone(),
+                        line,
+                        actual: self.scalar(start),
+                    });
                     assigned.push((k, v));
                     if !self.eat(",") && self.t[self.i].1 == self.t[self.i - 1].1 {
                         self.need("}")?;
@@ -2318,7 +2340,7 @@ impl P {
         }
         if self.eat("assert") {
             let l = self.t[self.i - 1].1;
-            let v = self.expr(0)?;
+            let v = self.condition()?;
             if !matches!(self.at(0), "," | ";" | "}" | "0u8")
                 && self.t[self.i].1 == self.t[self.i - 1].1
             {
@@ -2408,7 +2430,7 @@ impl P {
                 probe += 1;
             }
             let yields = tail && has_else && self.t.get(probe + 1).is_some_and(|t| t.0 == "}");
-            let c = self.expr(0)?;
+            let c = self.condition()?;
             let y = self.id();
             let n = self.id();
             let end = self.id();
@@ -2463,7 +2485,7 @@ impl P {
             let end = self.id();
             self.jump(&top);
             self.label(&top);
-            let c = if cond { self.expr(0)? } else { "1".into() };
+            let c = if cond { self.condition()? } else { "1".into() };
             self.branch(&c, &body, &end);
             self.label(&body);
             self.loops.push((top, end.clone()));
@@ -2903,6 +2925,7 @@ impl P {
                 let name = self.take()?;
                 self.need("{")?;
                 let o = self.rt("obj", &[]);
+                let mut fields = HashMap::new();
                 while !self.eat("}") {
                     if self.eat("@") {
                         self.take()?;
@@ -2919,18 +2942,25 @@ impl P {
                     let k = self.take()?;
                     self.need(":")?;
                     let bytes = self.at(0) == "Vec" && self.at(2) == "u8";
+                    let ty = Scalar::parse(self.at(0));
+                    if fields.insert(k.clone(), ty).is_some() {
+                        return Err(format!("duplicate field {name}.{k}"));
+                    }
                     self.ty()?;
                     if self.eat("=") {
+                        let start = self.i;
                         let v = if bytes && self.at(0) == "[" && self.at(1) == "]" {
                             self.i += 2;
                             self.rt("bytes", &["0"])
                         } else {
                             self.expr(0)?
                         };
+                        self.expect_scalar(start, ty)?;
                         self.put(&o, &k, &v)
                     }
                     self.eat(",");
                 }
+                self.record_defs.insert(name.clone(), fields);
                 self.ret(&o);
                 self.finish(&name, vec![])?;
                 continue;
@@ -2992,7 +3022,7 @@ impl P {
             }
             while self.eat("requires") {
                 let line = self.t[self.i - 1].1;
-                let cond = self.expr(0)?;
+                let cond = self.condition()?;
                 let ok = self.id();
                 let bad = self.id();
                 self.branch(&cond, &ok, &bad);
@@ -3091,6 +3121,17 @@ fn build() -> R<()> {
             return Err(format!(
                 "line {line}: mut arguments do not match signature of {name}"
             ));
+        }
+    }
+    for init in &p.initializers {
+        if let Some(fields) = p.record_defs.get(&init.record) {
+            let path = format!("line {}: {}.{}", init.line, init.record, init.field);
+            if let Some(ty) = fields
+                .get(&init.field)
+                .ok_or_else(|| format!("{path}: unknown field"))?
+            {
+                ty.check(init.actual).map_err(|e| format!("{path}: {e}"))?;
+            }
         }
     }
     for (name, actuals, line) in &p.typed_calls {

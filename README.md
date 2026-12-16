@@ -22,7 +22,7 @@ Le binaire bpack compilé ici est limité au mode local. L’aide amont mentionn
 
 ## État de la branche de développement
 
-Les déclarations locales simples ont une portée de bloc. Le compilateur vérifie les bornes des littéraux entiers, les types scalaires connus des affectations, des retours et des arguments simples. Il signale les paramètres en double, deux arguments mutables qui désignent directement la même variable et les instructions `fail` non interceptées dans une fonction sans clause `fails`. Ces vérifications restent partielles pour les expressions composées, les génériques, les alias, les motifs et les effets transitifs.
+Les déclarations locales simples ont une portée de bloc. Il exige des conditions booléennes pour les expressions scalaires simples et rejette les champs inconnus ou en double dans les constructions de structures. Le compilateur vérifie les bornes des littéraux entiers, les types scalaires connus des affectations, des retours et des arguments simples. Il signale les paramètres en double, deux arguments mutables qui désignent directement la même variable et les instructions `fail` non interceptées dans une fonction sans clause `fails`. Ces vérifications restent partielles pour les expressions composées, les génériques, les alias, les motifs et les effets transitifs.
 
 Le compilateur gère davantage de motifs de `match`, les tuples, les méthodes avec receveur mutable et les blocs `defer` hors boucle. Les nettoyages enregistrés s’exécutent en ordre inverse à la sortie de la fonction. Les services Unix nécessaires à Casket couvrent notamment les processus, signaux et opérations sur fichiers.
 
@@ -31,6 +31,7 @@ Le compilateur gère davantage de motifs de `match`, les tuples, les méthodes a
 Après `make corpus`, utiliser les cibles suivantes dans l’ordre. La compilation Wasm utilise Clang avec une cible wasm32, le linker livré avec Rust et la bibliothèque standard de cette cible. Les tests JavaScript utilisent Bun. Si `clang --print-targets` ne mentionne pas wasm32 sur macOS, installer LLVM avec Homebrew et lancer `WASM_CC="$(brew --prefix llvm)/bin/clang" make wasm-test`. Ce réglage concerne uniquement la génération WebAssembly.
 
     rustup target add wasm32-unknown-unknown
+    rustup component add llvm-tools-preview
     make extensions
     make wasm-test
     make casket

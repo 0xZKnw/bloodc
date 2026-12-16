@@ -95,7 +95,21 @@ struct Binding {
     u32: bool,
 }
 
+pub struct Initializer {
+    pub record: String,
+    pub field: String,
+    pub line: usize,
+    pub actual: Option<Value>,
+}
+
 impl P {
+    pub fn condition(&mut self) -> R<String> {
+        let start = self.i;
+        let v = self.expr(0)?;
+        self.expect_scalar(start, Some(Scalar::Bool))?;
+        Ok(v)
+    }
+
     pub fn bind_local(&mut self, name: &str) {
         let slot = format!("{name}.{}", self.id());
         let previous = self.frame.names.insert(name.into(), slot);
