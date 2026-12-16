@@ -1,0 +1,9 @@
+/target/
+/rt/target/
+/dist/
+/SHA256SUMS
+__pycache__/
+*.pyc
+.DS_Store
+/core
+/core.*
