@@ -34,9 +34,23 @@ Le compilateur vérifie les bornes des littéraux entiers, les types scalaires e
 
 Les appels directs sont vérifiés par rapport aux clauses `needs` et `fails`. Les couches de `provide` ont une portée locale. Le compilateur vérifie les erreurs déclarées propagées avec `?` et distingue les traitements locaux par `try` et `??`. Si un `catch` couvre seulement une partie des variantes d’une énumération utilisateur, les autres erreurs doivent être propagées ou traitées.
 
-Les emprunts d’un même appel sont comparés par variable, champ et indice. Les alias directs sont suivis lors des déclarations et des réaffectations simples. Deux indices dynamiques peuvent désigner le même élément. Une lecture après un `move` explicite d’une valeur non copiable est rejetée dans les chemins suivis. La vérification reste partielle pour les génériques, les alias indirects, les fermetures, les boucles et les appels dynamiques.
+Les emprunts d’un même appel sont comparés par variable, champ et indice. Le suivi inclut les alias passés par des champs, des éléments de vecteur, des branches et des retours déclarés avec `from`. Deux indices dynamiques peuvent désigner le même élément. Une lecture après un `move` explicite d’une valeur non copiable est rejetée dans les chemins suivis. Le compilateur suit les déplacements à travers les sorties de boucle et contrôle les arguments de `recur`. Un retour direct `-> view T` doit préciser ses sources avec `from { ... }`.
 
-Le compilateur gère davantage de motifs de `match`, les tuples, les méthodes avec receveur mutable et les blocs `defer` hors boucle. Les nettoyages enregistrés s’exécutent en ordre inverse à la sortie de la fonction. Les services Unix nécessaires à Casket couvrent notamment les processus, signaux et opérations sur fichiers.
+Les fonctions et les structures génériques sont spécialisées pour les types utilisés. Le compilateur accepte des arguments explicites comme `identity<u8>(42)` et infère des types à partir des arguments connus. Les fermetures typées acceptent zéro, un ou plusieurs paramètres. Elles conservent leur propre environnement entre les appels. Le fichier [tests/advanced.blood](tests/advanced.blood) combine ces fonctionnalités.
+
+Dans les boucles, `defer` et `errdefer` s’exécutent en ordre inverse à la sortie de l’itération, y compris lors de `break`, `continue`, `recur`, d’un retour ou de la propagation d’une erreur. Hors des boucles, les nettoyages restent attachés à la sortie de la fonction. Les services Unix nécessaires à Casket couvrent notamment les processus, signaux et opérations sur fichiers.
+
+### Compiler un paquet local
+
+    make corpus
+    ./target/release/bloodc target/corpus/casket --package cli
+    ./target/program --version
+    ./target/release/bloodc target/corpus/thermite/blood --package thermite --check
+    ./target/release/bloodc assembly/package.blood --check
+
+Avec `--package` ou un fichier `package.blood`, le résolveur suit les membres locaux de `workspace.blood`, les motifs `répertoire/*`, les dépendances nommées ou relatives et les champs `src` et `entry`. Il vérifie les cycles, les noms ambigus et les appels directs privés entre paquets. En l’absence de paquet local, `http`, `tls` et `tar` utilisent les primitives du runtime. La compilation classique par répertoire reste disponible pour les corpus sans manifestes complets.
+
+Les contraintes génériques, les durées de vie complexes, les captures par référence et les effets des appels indirects restent partiels. L’analyse des boucles peut refuser un déplacement sûr si la réinitialisation dépend du tour suivant. Le résolveur local ne télécharge pas de dépendances et ne valide pas toutes les capacités et autorisations FFI des manifestes.
 
 ### Construire Hex et Casket
 

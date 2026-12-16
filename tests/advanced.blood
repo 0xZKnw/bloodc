@@ -1,0 +1,101 @@
+namespace advanced
+
+struct Pair<A, B> { left: A, right: B }
+
+fn identity<T>(value: T) -> T { value }
+fn make<A, B>(a: A, b: B) -> Pair<A, B> { Pair<A, B> { left: a, right: b } }
+fn left<A, B>(pair: Pair<A, B>) -> A { pair.left }
+fn first<T>(xs: Vec<T>) -> T { xs[0] }
+fn apply<A, B>(x: A, f: |A| -> B) -> B { f(x) }
+fn combine(f: |u8, u8| -> u8, a: u8, b: u8) -> u8 { f(a, b) }
+
+fn counter(seed: u8) -> || -> u8 {
+    || -> u8 { seed += 1; seed }
+}
+
+fn borrowed(s: str) -> view str from { s } { let alias = s; alias }
+fn consume(move s: str) -> str { s }
+fn swap(mut a: str, mut b: str) { let t = a; a = b; b = t }
+
+struct Stopped {}
+fn fail_in_loop(mut n: u8) fails { Stopped } {
+    loop {
+        errdefer { n += 8 }
+        defer { n += 1 }
+        fail Stopped {}
+    }
+}
+
+fn exit_loop(mut n: u8) {
+    for i in 0..3 {
+        defer { n += 1 }
+        for j in 0..4 {
+            defer { n += 2 }
+            return
+        }
+    }
+}
+
+fn cleanup() -> u8 {
+    let n: u64 = 0
+    for i in 0..5 {
+        defer { n = n * 10 + 1 }
+        if i == 1 { continue }
+        defer { n = n * 10 + 2 }
+        if i == 2 { break }
+    }
+    assert n == 21121
+    let r: u8 = 0
+    loop (j: u8 = 1) {
+        defer { r += j }
+        if j == 3 { break }
+        recur(j + 1)
+    }
+    assert r == 6
+    let x: u8 = 0
+    exit_loop(mut x)
+    assert x == 3
+    try { fail_in_loop(mut x)? } catch { Stopped {} => () }
+    assert x == 12
+    0
+}
+
+fn main() -> u8 {
+    assert cleanup() == 0
+    let pair: Pair<u8, str> = make(42u8, "answer")
+    assert identity(left(pair)) == 42
+    assert identity<str>(pair.right) == "answer"
+    let flags: Vec<bool> = [true, false]
+    assert first(flags)
+    let nested = Pair<Pair<u8, str>, bool> { left: pair, right: true }
+    assert nested.left.left == 42
+
+    let bias = 3u8
+    let plus = |a: u8, b: u8| -> u8 { a + b + bias }
+    let next = counter(41)
+    assert combine(plus, 1, 2) == 6
+    assert next() == 42
+    assert next() == 43
+    let twice = |n: u8| -> u8 { plus(n, n) }
+    assert twice(2) == 7
+    assert apply(2u8, |n: u8| -> bool { n == 2 })
+
+    let text = "start"
+    for i in 0..3 {
+        let old = consume(move text)
+        text = "$old."
+    }
+    assert borrowed(text) == "start..."
+    let i: str = "outer"
+    let count: u8 = loop (i: u8 = 0) {
+        if i == 3 { break i }
+        recur(i + 1)
+    }
+    assert count == 3 && i == "outer"
+    let a = "a"
+    let b = "b"
+    let parts = Pair<str, str> { left: a, right: b }
+    swap(mut parts.left, mut parts.right)
+    assert parts.left == "b" && parts.right == "a"
+    0
+}

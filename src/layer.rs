@@ -5,6 +5,8 @@ use super::*;
 
 #[derive(Clone, Default)]
 pub struct Layer {
+    pub path: std::path::PathBuf,
+    pub scope: String,
     pub needs: BTreeSet<String>,
     pub services: Vec<String>,
     pub methods: Vec<String>,
@@ -105,7 +107,15 @@ impl P {
             for (variable, tokens) in layer.initializers {
                 let old = std::mem::replace(&mut self.t, tokens);
                 let i = std::mem::replace(&mut self.i, 0);
+                let start = self.calls.len();
+                let scope = std::mem::replace(&mut self.scope, layer.scope.clone());
                 let value = self.expr(0)?;
+                self.scope = scope;
+                for i in start..self.calls.len() {
+                    self.call_sources
+                        .entry(i)
+                        .or_insert_with(|| layer.path.clone());
+                }
                 self.t = old;
                 self.i = i;
                 let key = self.lit(&format!("{name}.{variable}"));

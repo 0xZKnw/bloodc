@@ -3,12 +3,14 @@
 use super::*;
 use std::path::PathBuf;
 pub(super) type Tok = (String, usize);
+#[derive(Clone)]
 struct Unit {
+    private: bool,
     scope: String,
     path: PathBuf,
     tokens: Vec<Tok>,
 }
-fn gather(path: &Path, paths: &mut Vec<PathBuf>) -> R<()> {
+pub(super) fn gather(path: &Path, paths: &mut Vec<PathBuf>, manifest: bool) -> R<()> {
     if path.is_file() {
         paths.push(path.to_owned());
         return Ok(());
@@ -23,8 +25,9 @@ fn gather(path: &Path, paths: &mut Vec<PathBuf>) -> R<()> {
             if !matches!(
                 ent.file_name().to_str(),
                 Some("target" | "node_modules" | ".git")
-            ) {
-                gather(&p, paths)?
+            ) && (!manifest || !p.join("package.blood").is_file())
+            {
+                gather(&p, paths, manifest)?;
             }
         } else if p.extension().and_then(|x| x.to_str()) == Some("blood") {
             paths.push(p)
@@ -93,6 +96,7 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
             defs.entry("__selected_test".into())
                 .or_default()
                 .push(Unit {
+                    private: false,
                     scope: scope.clone(),
                     path: path.to_owned(),
                     tokens: part,
@@ -154,6 +158,9 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
                         }
                         _ => {}
                     }
+                }
+                if i > 0 && tokens[i - 1].0 == "copy" {
+                    p.copy_types.insert(name.clone());
                 }
                 p.enums.insert(name);
             }
@@ -229,6 +236,7 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
         }
         part.push((String::new(), tokens[i - 1].1));
         defs.entry(key).or_default().push(Unit {
+            private: start > 0 && tokens[start - 1].0 == "priv",
             scope: scope.clone(),
             path: path.to_owned(),
             tokens: part,
@@ -238,7 +246,20 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
 }
 pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
     let mut paths = vec![];
-    gather(root, &mut paths)?;
+    let selected = std::env::args()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|a| a[0] == "--package")
+        .map(|a| a[1].clone())
+        .or_else(|| (root.file_name()?.to_str()? == "package.blood").then(String::new));
+    let graph = selected
+        .map(|name| package::Graph::resolve(root, &name))
+        .transpose()?;
+    if let Some(graph) = &graph {
+        paths.extend(graph.owners.keys().cloned())
+    } else {
+        gather(root, &mut paths, false)?
+    }
     paths.sort();
     let mut defs = HashMap::new();
     for path in &paths {
@@ -249,6 +270,27 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
             continue;
         }
         index(path, &mut defs, p).map_err(|e| format!("{}: {e}", path.display()))?
+    }
+    if let Some(graph) = &graph {
+        let (ns, name) = graph.entry.rsplit_once('.').unwrap_or(("", &graph.entry));
+        let mut candidates = vec![];
+        for key in [name, &graph.entry] {
+            if let Some(units) = defs.get_mut(key) {
+                for i in (0..units.len()).rev() {
+                    if units[i].tokens[0].0 == "fn"
+                        && (key == graph.entry || units[i].scope == ns)
+                        && graph.is_root(&units[i].path)
+                    {
+                        candidates.push(units.remove(i));
+                    }
+                }
+            }
+        }
+        if candidates.len() != 1 {
+            return Err(format!("expected one package entry {}", graph.entry));
+        }
+        candidates[0].tokens[1].0 = "main".into();
+        defs.insert("main".into(), candidates);
     }
     if p.test_filter.is_some() {
         if p.matches.len() != 1 {
@@ -380,8 +422,14 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
     }
     defs.retain(|_, u| !u.is_empty());
     for (k, u) in &defs {
+        if u.len() == 1 && u[0].tokens.get(2).is_some_and(|t| t.0 == "<") {
+            p.generics.register(&u[0].tokens)?;
+        }
         if u.len() == 1 && u[0].tokens[0].0 == "fn" {
             let ts = &u[0].tokens;
+            if let Some(params) = borrow::view_params(ts)? {
+                p.view_params.insert(k.clone(), params);
+            }
             let mut contract = effects::Contract::parse(ts);
             let ns = &u[0].scope;
             if !ns.is_empty() {
@@ -405,8 +453,21 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
             }
             if let Some(i) = ts.windows(2).position(|w| w[0].0 == ")" && w[1].0 == "->") {
                 if let Some(t) = ts.get(i + 2) {
+                    if matches!(t.0.as_str(), "|" | "||") {
+                        let mut q = P {
+                            t: ts.clone(),
+                            i: i + 2,
+                            ..Default::default()
+                        };
+                        p.returns.insert(k.clone(), q.callback_type()?);
+                        continue;
+                    }
                     let mut ty = t.0.clone();
                     let mut j = i + 3;
+                    if ty == "view" {
+                        ty = ts.get(j).ok_or("missing view type")?.0.clone();
+                        j += 1;
+                    }
                     while j + 1 < ts.len() && ts[j].0 == "." {
                         ty.push('.');
                         ty += &ts[j + 1].0;
@@ -508,13 +569,23 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
             pending.push(key.clone());
         }
     }
+    let owners: HashMap<_, _> = defs
+        .iter()
+        .filter(|(_, us)| graph.is_some() && us.len() == 1)
+        .map(|(key, us)| (key.clone(), (us[0].path.clone(), us[0].private)))
+        .collect();
     while let Some(k) = pending.pop() {
         if p.functions.contains_key(&k) {
             continue;
         }
-        let mut matches = defs
-            .remove(&k)
-            .ok_or_else(|| format!("unresolved symbol {k}"))?;
+        let mut matches = if let Some((base, tokens)) = p.generics.instances.get(&k) {
+            let mut u = defs[base][0].clone();
+            u.tokens = tokens.clone();
+            vec![u]
+        } else {
+            defs.remove(&k)
+                .ok_or_else(|| format!("unresolved symbol {k}"))?
+        };
         if matches.len() != 1 {
             return Err(format!(
                 "ambiguous symbol {k}: {} declarations",
@@ -523,7 +594,7 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
         }
         let u = matches.pop().unwrap();
         p.scope = u.scope;
-        p.t = u.tokens;
+        p.t = p.expand_generics(u.tokens, 0)?;
         p.i = 0;
         let old = p.calls.len();
         p.direct_env = p.layer_methods.contains(&k);
@@ -539,7 +610,24 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
                 p.at(0)
             )
         })?;
-        for (callee, _) in &p.calls[old..] {
+        for (idx, (callee, _)) in p.calls.iter().enumerate().skip(old) {
+            let source = p.call_sources.get(&idx).unwrap_or(&u.path);
+            if let (Some(graph), Some((path, private))) = (
+                &graph,
+                owners.get(
+                    p.generics
+                        .instances
+                        .get(callee)
+                        .map_or(callee, |(base, _)| base),
+                ),
+            ) {
+                if !graph.allows(source, path) {
+                    return Err(format!("{k}: undeclared dependency for {callee}"));
+                }
+                if *private && graph.owners[source] != graph.owners[path] {
+                    return Err(format!("{k}: private symbol {callee}"));
+                }
+            }
             pending.push(callee.clone())
         }
     }
@@ -559,7 +647,11 @@ fn index_layer(
         ..P::default()
     };
     let name = q.path_name()?;
-    let mut layer = layer::Layer::default();
+    let mut layer = layer::Layer {
+        path: path.to_owned(),
+        scope: scope.into(),
+        ..Default::default()
+    };
     if q.at(0) == "(" {
         q.skip("(", ")")?;
     }
@@ -645,6 +737,7 @@ fn index_layer(
                 );
             }
             defs.entry(symbol).or_default().push(Unit {
+                private: false,
                 scope: scope.to_owned(),
                 path: path.to_owned(),
                 tokens: part,

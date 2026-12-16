@@ -17,6 +17,7 @@ pub enum Value {
     Typed(Scalar),
     Integer(i128, i128),
     Vector(String),
+    Callable(String),
 }
 
 fn fits(n: i128, signed: bool, bits: u8) -> bool {
@@ -53,7 +54,7 @@ impl Scalar {
     pub fn check(self, actual: Option<Value>) -> R<()> {
         let got = match actual {
             None => return Ok(()),
-            Some(Value::Record(name) | Value::Vector(name)) => name,
+            Some(Value::Record(name) | Value::Vector(name) | Value::Callable(name)) => name,
             Some(Value::Typed(ty)) if ty == self => return Ok(()),
             Some(Value::Typed(Self::Number)) if matches!(self, Self::Int(..) | Self::Float) => {
                 return Ok(())
@@ -96,11 +97,15 @@ pub fn integer(text: &str) -> R<(u64, Option<Scalar>)> {
 
 #[derive(Default)]
 pub struct Frame {
+    pub redirects: Vec<(String, String)>,
+    pub captures: Vec<String>,
+    pub return_sources: Option<BTreeSet<String>>,
     pub pending_errors: HashMap<String, BTreeSet<String>>,
     pub element: Option<Value>,
     pub block_value: Option<Value>,
     pub branches: HashMap<String, Value>,
-    pub origins: HashMap<String, borrow::Place>,
+    pub origins: borrow::Origins,
+    pub temporary: borrow::Origins,
     pub contract: effects::Contract,
     pub propagate: String,
     pub try_depth: usize,
@@ -154,10 +159,12 @@ impl P {
     pub fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let mark = self.frame.bindings.len();
         let before = self.frame.moved.clone();
+        let aliases = self.frame.origins.clone();
         let outer = std::mem::take(&mut self.frame.terminated);
         let value = f(self)?;
         if self.frame.terminated {
             self.frame.moved = before;
+            self.frame.origins = aliases;
         }
         self.frame.last_exit = self.frame.terminated;
         self.frame.terminated = outer;
@@ -249,6 +256,9 @@ impl P {
     pub fn known_type(&self, name: &str) -> Option<Value> {
         if let Some(t) = Scalar::parse(name) {
             return Some(Value::Typed(t));
+        }
+        if name.starts_with('|') && name.contains("|->") {
+            return Some(Value::Callable(name.into()));
         }
         if name.starts_with("Vec<") {
             return self
@@ -364,7 +374,7 @@ impl Value {
 
     pub fn label(&self) -> String {
         match self {
-            Value::Record(name) | Value::Vector(name) => name.clone(),
+            Value::Record(name) | Value::Vector(name) | Value::Callable(name) => name.clone(),
             Value::Integer(..) => Scalar::Number.label(),
             Value::Typed(t) => t.label(),
         }
@@ -372,6 +382,11 @@ impl Value {
     pub fn check(&self, actual: Option<Value>) -> R<()> {
         if let Value::Typed(t) = self {
             return t.check(actual);
+        }
+        if let Value::Callable(signature) = self {
+            if actual.is_none() {
+                return Err(format!("expected closure {signature}"));
+            }
         }
         if let Some(value) = actual {
             if self.label() != value.label() {
@@ -388,7 +403,7 @@ impl Value {
         match self {
             Value::Integer(..) => Some(Scalar::Number),
             Value::Typed(t) => Some(t),
-            Value::Record(_) | Value::Vector(_) => None,
+            Value::Record(_) | Value::Vector(_) | Value::Callable(_) => None,
         }
     }
 }

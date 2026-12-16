@@ -1,26 +1,119 @@
-// Non-mutating comparator closures. A list holds a dispatch tag followed by
+// Closures capture a local environment by value. A list holds a dispatch tag followed by
 // captured values. Only compiler-generated targets can be called.
 use super::*;
 impl P {
-    pub fn closure(&mut self) -> R<String> {
-        self.eat("mut");
-        let arg = self.take()?;
-        self.need(":")?;
-        self.ty()?;
-        self.need("|")?;
-        if self.eat("->") {
-            self.ty()?;
+    pub fn callback_type(&mut self) -> R<String> {
+        let mut args = vec![];
+        if !self.eat("||") {
+            self.need("|")?;
+            loop {
+                args.push(self.parsed_type()?);
+                if self.eat("|") {
+                    break;
+                }
+                self.need(",")?;
+            }
         }
-        self.captured_block(arg)
+        self.need("->")?;
+        Ok(format!("|{}|->{}", args.join(","), self.parsed_type()?))
     }
-    pub fn captured_block(&mut self, arg: String) -> R<String> {
+    pub fn parsed_type(&mut self) -> R<String> {
+        if matches!(self.at(0), "|" | "||") {
+            return self.callback_type();
+        }
+        self.eat("view");
+        let ty = self.type_name(0);
+        self.ty()?;
+        Ok(ty)
+    }
+    pub fn closure(&mut self, nullary: bool) -> R<String> {
+        let mut params = vec![];
+        let mut types = vec![];
+        if !nullary {
+            loop {
+                self.eat("mut");
+                let name = self.take()?;
+                if params.contains(&name) {
+                    return Err(format!("duplicate closure parameter {name}"));
+                }
+                params.push(name);
+                self.need(":")?;
+                types.push(self.parsed_type()?);
+                if self.eat("|") {
+                    break;
+                }
+                self.need(",")?;
+            }
+        }
+        let output = if self.eat("->") {
+            self.parsed_type()?
+        } else {
+            "_".into()
+        };
+        let signature = format!("|{}|->{output}", types.join(","));
+        let env = self.captured_block(params, types, Some(output))?;
+        self.types.insert(env.clone(), signature);
+        Ok(env)
+    }
+    pub fn call_closure(&mut self, key: &str) -> R<String> {
+        let signature = self.types[key].clone();
+        let (inputs, output) = signature[1..]
+            .split_once("|->")
+            .ok_or("invalid closure signature")?;
+        let params: Vec<_> = inputs.split(',').filter(|s| !s.is_empty()).collect();
+        let env = self.load(key);
+        self.use_place(&env, false)?;
+        let tag = self.rt("index", &[&env, "0"]);
+        let mut args = vec![];
+        while !self.eat(")") {
+            let start = self.i;
+            let v = self.expr(0)?;
+            if let Some(t) = params.get(args.len()) {
+                self.expect_type(start, &v, self.known_type(t).as_ref())?;
+            }
+            args.push(v);
+            if !self.eat(",") {
+                self.need(")")?;
+                break;
+            }
+        }
+        if params.len() != args.len() {
+            return Err(format!(
+                "closure {key}: expected {} arguments, received {}",
+                params.len(),
+                args.len()
+            ));
+        }
+        let input = match args.as_slice() {
+            [] => "0".into(),
+            [a] => a.clone(),
+            _ => {
+                let list = self.rt("list", &[]);
+                for a in args {
+                    self.rt("push", &[&list, &a]);
+                }
+                list
+            }
+        };
+        let result = self.val(&format!(
+            "call i64 @apply(i64 {tag}, i64 {env}, i64 {input})"
+        ));
+        self.types.insert(result.clone(), output.into());
+        Ok(result)
+    }
+    pub fn captured_block(
+        &mut self,
+        params: Vec<String>,
+        types: Vec<String>,
+        output: Option<String>,
+    ) -> R<String> {
         let start = self.i;
         self.skip("{", "}")?;
         let captures: Vec<_> = self
             .vars
             .iter()
             .filter(|v| {
-                **v != arg
+                !params.contains(v)
                     && self.t[start..self.i].iter().any(|(t, _)| {
                         t == *v
                             || t.starts_with('"')
@@ -39,6 +132,7 @@ impl P {
         self.rt("push", &[&env, &tag.to_string()]);
         for key in &captures {
             let value = self.load(key);
+            self.use_place(&value, false)?;
             self.rt("push", &[&env, &value]);
         }
         let mut outer = P::default();
@@ -56,13 +150,31 @@ impl P {
                 std::mem::swap(&mut outer.loops, &mut self.loops);
                 std::mem::swap(&mut outer.mutable_args, &mut self.mutable_args);
                 std::mem::swap(&mut outer.u32s, &mut self.u32s);
-                std::mem::swap(&mut outer.callbacks, &mut self.callbacks);
+                std::mem::swap(&mut outer.recur_args, &mut self.recur_args);
             }};
         }
         swap_locals!();
         self.start();
         self.frame.contract = outer.frame.contract.clone();
-        self.save(&arg, "%arg_input");
+        // Fork hands its error to Task.join. Ordinary closures return directly.
+        if let Some(ty) = output {
+            self.frame.contract.fails.clear();
+            self.frame.propagate = self.catch.clone();
+            self.frame.infallible = Some(self.catch.clone());
+            self.frame.result = self.known_type(&ty);
+        }
+        for (i, key) in params.iter().enumerate() {
+            let input = if params.len() == 1 {
+                "%arg_input".into()
+            } else {
+                self.rt("index", &["%arg_input", &i.to_string()])
+            };
+            self.save(key, &input);
+            self.types.insert(key.clone(), types[i].clone());
+            if types[i] == "u32" {
+                self.u32s.insert(key.clone());
+            }
+        }
         for (idx, key) in captures.iter().enumerate() {
             let value = self.rt("index", &["%arg_env", &(idx + 1).to_string()]);
             self.save(key, &value);
@@ -73,6 +185,7 @@ impl P {
                 self.u32s.insert(key.clone());
             }
         }
+        self.frame.captures = captures;
         self.block(true)?;
         self.finish(&name, vec!["env".into(), "input".into()])?;
         swap_locals!();

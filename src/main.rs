@@ -69,12 +69,14 @@ struct P {
     catch: String,
     exit: String,
     deferred: Vec<(String, String, bool)>,
-    loops: Vec<(String, String)>,
+    loops: Vec<loops::Loop>,
     recur_args: HashMap<String, Vec<String>>,
     constants: BTreeSet<String>,
     constant_names: HashMap<String, String>,
     functions: HashMap<String, usize>,
+    generics: generic::Generics,
     calls: Vec<(String, usize)>,
+    call_sources: HashMap<usize, std::path::PathBuf>,
     prefixes: BTreeSet<String>,
     enums: BTreeSet<String>,
     variants: HashMap<String, BTreeSet<String>>,
@@ -99,10 +101,10 @@ struct P {
     layer_methods: BTreeSet<String>,
     layer_states: HashMap<String, Vec<(String, String)>>,
     closures: Vec<String>,
-    callbacks: BTreeSet<String>,
     wasm: bool,
     types: HashMap<String, String>,
     returns: HashMap<String, String>,
+    view_params: HashMap<String, Vec<usize>>,
     methods: HashMap<String, bool>,
     mutable_args: Vec<String>,
     mut_signatures: HashMap<String, Vec<bool>>,
@@ -322,11 +324,15 @@ impl P {
         self.emit(&format!("{l}:"))
     }
     fn jump(&mut self, l: &str) {
-        self.emit(&format!("br label %{l}"))
+        self.emit(&format!("br label %{}", self.target(l)))
     }
     fn branch(&mut self, c: &str, y: &str, n: &str) {
         let b = self.val(&format!("icmp ne i64 {c}, 0"));
-        self.emit(&format!("br i1 {b}, label %{y}, label %{n}"))
+        self.emit(&format!(
+            "br i1 {b}, label %{}, label %{}",
+            self.target(y),
+            self.target(n)
+        ))
     }
     fn save(&mut self, k: &str, v: &str) {
         if let Some(ty) = self.types.get(v).cloned() {
@@ -650,6 +656,7 @@ impl P {
         let mut modes = vec![];
         let mut actuals = vec![];
         let mut borrowed = Vec::new();
+        let mut returned = vec![];
         let call_line = self.t[self.i - 1].1;
         while receiver.is_some() || !self.eat(")") {
             let implicit = receiver.is_some();
@@ -663,6 +670,13 @@ impl P {
                 actual = self.fact(start, &v);
                 (v, m)
             };
+            if self
+                .view_params
+                .get(&z)
+                .is_some_and(|indices| indices.contains(&a.len()))
+            {
+                returned.extend(self.sources(&v));
+            }
             actuals.push(actual.clone());
             modes.push(mutable);
             let copied = matches!(
@@ -672,9 +686,7 @@ impl P {
                 ))
             );
             if mutable || !(copied || self.is_copy(&v)) {
-                if let Some(place) = self.borrowed_place(&v) {
-                    place.borrow(mutable, &mut borrowed)?;
-                }
+                self.borrow_arg(&v, mutable, &mut borrowed)?;
             }
             if mutable {
                 let cell = self.rt("ref", &[&v]);
@@ -692,9 +704,17 @@ impl P {
                 break;
             }
         }
+        let z = self.infer_instance(z, &actuals)?;
         self.check_call(&z)?;
         let callee = if let Some(routes) = self.routes.get(&z) {
             for target in routes {
+                if let Some(layer) = target
+                    .rsplit_once('.')
+                    .and_then(|(name, _)| self.layers.get(name))
+                {
+                    self.call_sources
+                        .insert(self.calls.len(), layer.path.clone());
+                }
                 self.calls.push((target.clone(), a.len()));
                 self.mut_calls
                     .push((target.clone(), modes.clone(), call_line));
@@ -722,6 +742,9 @@ impl P {
                 .collect::<Vec<_>>()
                 .join(",")
         ));
+        if !returned.is_empty() {
+            self.frame.temporary.insert(result.clone(), returned);
+        }
         for (cell, (op, k, b)) in resets {
             let val = self.rt("deref", &[&cell]);
             if op == "var" {
@@ -850,32 +873,28 @@ impl P {
                 let end = self.id();
                 self.jump(&top);
                 self.label(&top);
-                self.loops.push((top, end.clone()));
-                self.block(false)?;
-                self.end_iter(end.clone());
+                self.begin_iter(top, end.clone(), None, false);
+                self.loop_body()?;
+                let result = self.end_iter()?;
                 if !self.vars.contains(&end) {
                     return Err("loop needs a result".into());
                 }
-                self.load(&end)
+                self.branch_result(&end, result)
             }
             "fork" if self.at(0) == "{" => {
                 if self.wasm {
                     return Err("fork needs the native runtime".into());
                 }
                 let index = self.closures.len();
-                let env = self.captured_block(".input".into())?;
+                let env = self.captured_block(vec![], vec![], None)?;
                 let name = &self.closures[index];
                 let value = self.val(&format!("call i64 @bc_spawn(ptr @b_{name}, i64 {env})"));
                 self.check();
                 value
             }
-            "|" => self.closure()?,
-            _ if self.callbacks.contains(&z) && self.eat("(") => {
-                let env = self.load(&z);
-                let tag = self.rt("index", &[&env, "0"]);
-                let arg = self.expr(0)?;
-                self.need(")")?;
-                self.val(&format!("call i64 @apply(i64 {tag}, i64 {env}, i64 {arg})"))
+            "|" | "||" => self.closure(z == "||")?,
+            _ if self.types.get(&z).is_some_and(|ty| ty.starts_with('|')) && self.eat("(") => {
+                self.call_closure(&z)?
             }
             _ if self.services.contains_key(&z) => self.service_call(&z)?,
             _ if z
@@ -1090,6 +1109,7 @@ impl P {
             "[" => {
                 let element = self.frame.element.take();
                 let a = self.rt("list", &[]);
+                let mut position = 0;
                 while !self.eat("]") {
                     let comp = (0..)
                         .take_while(|n| !matches!(self.at(*n), "" | "]" | "," | ";"))
@@ -1103,10 +1123,10 @@ impl P {
                         self.need("]")?;
                         let end = self.i;
                         self.i = start;
-                        let h = self.iter(&k, &it);
+                        self.iter(&k, &it);
                         let v = self.expr(0)?;
                         self.rt("push", &[&a, &v]);
-                        self.end_iter(h);
+                        self.end_iter()?;
                         self.i = end;
                         break;
                     }
@@ -1121,6 +1141,10 @@ impl P {
                         }
                         return Ok(self.rt("bytes", &[&n]));
                     }
+                    if self.t[start].0 != "move" {
+                        self.track_member(&a, format!("[{position}]"), &v);
+                    }
+                    position += 1;
                     self.rt("push", &[&a, &v]);
                     if !self.eat(",") {
                         self.need("]")?;
@@ -1133,6 +1157,7 @@ impl P {
                 let mark = self.mark();
                 let c = self.condition()?;
                 let before = self.frame.moved.clone();
+                let prior_aliases = self.frame.origins.clone();
                 let y = self.id();
                 let n = self.id();
                 let end = self.id();
@@ -1140,10 +1165,12 @@ impl P {
                 self.label(&y);
                 let v = self.value_block()?;
                 let yes = self.frame.block_value.take();
+                let mut sources = self.sources(&v);
                 self.save(&end, &v);
                 self.jump(&end);
                 self.label(&n);
                 let then_moves = std::mem::replace(&mut self.frame.moved, before);
+                let then_aliases = std::mem::replace(&mut self.frame.origins, prior_aliases);
                 self.end_scope(mark);
                 self.need("else")?;
                 let (v, no) = if self.at(0) == "if" {
@@ -1156,9 +1183,14 @@ impl P {
                     (v, self.frame.block_value.take())
                 };
                 let result = Value::join(yes, no)?;
+                sources.extend(self.sources(&v));
+                if !sources.is_empty() {
+                    self.frame.origins.insert(end.clone(), sources);
+                }
                 self.save(&end, &v);
                 self.jump(&end);
                 self.join_moves(then_moves);
+                borrow::merge(&mut self.frame.origins, then_aliases);
                 self.label(&end);
                 self.branch_result(&end, result)
             }
@@ -1169,6 +1201,9 @@ impl P {
                 let mut result = None;
                 let before = self.frame.moved.clone();
                 let mut merged = Vec::new();
+                let mut sources = vec![];
+                let prior_aliases = self.frame.origins.clone();
+                let mut aliases = borrow::Origins::new();
                 while !self.eat("}") {
                     let mark = self.mark();
                     let c = self.arm(&v)?;
@@ -1190,12 +1225,17 @@ impl P {
                         result = Value::join(result, self.fact(start, &e))?;
                         e
                     };
+                    sources.extend(self.sources(&e));
                     self.save(&end, &e);
                     self.jump(&end);
                     self.label(&n);
                     self.end_scope(mark);
                     merged.append(&mut self.frame.moved);
                     self.frame.moved = before.clone();
+                    borrow::merge(
+                        &mut aliases,
+                        std::mem::replace(&mut self.frame.origins, prior_aliases.clone()),
+                    );
                     self.eat(",");
                 }
                 let message = self.lit(&format!(
@@ -1208,6 +1248,10 @@ impl P {
                 self.label(&end);
                 self.frame.moved.clear();
                 self.join_moves(merged);
+                self.frame.origins = aliases;
+                if !sources.is_empty() {
+                    self.frame.origins.insert(end.clone(), sources);
+                }
                 self.branch_result(&end, result)
             }
             _ if z.starts_with('"') => self.quote(&z)?,
@@ -1737,6 +1781,9 @@ impl P {
                         line,
                         actual: self.fact(start, &v),
                     });
+                    if self.t[start].0 != "move" {
+                        self.track_member(&id, k.clone(), &v);
+                    }
                     assigned.push((k, v));
                     if !self.eat(",") && self.t[self.i].1 == self.t[self.i - 1].1 {
                         self.need("}")?;
@@ -1770,7 +1817,7 @@ impl P {
                 };
                 if self.eat("..") {
                     let n = self.expr(0)?;
-                    x = self.rt("slice", &[&x, &idx, &n])
+                    x = self.rt("slice", &[&x, &idx, &n]);
                 } else {
                     let v = self.rt("index", &[&x, &idx]);
                     self.store.insert(v.clone(), ("assign".into(), x, idx));
@@ -1852,7 +1899,8 @@ impl P {
                         self.sort_by(&x, true)?;
                         continue;
                     }
-                    if m == "view_at" {
+                    let view = m == "view_at";
+                    if view {
                         m = "at".into();
                     }
                     if m == "to_bits" && self.types.get(&x).is_none_or(|ty| ty != "f32") {
@@ -1923,7 +1971,11 @@ impl P {
                             return Err(format!("unsupported method {m}/{}", a.len()));
                         }
                         x = self.rt(&m, &a.iter().map(String::as_str).collect::<Vec<_>>());
+                        if view {
+                            self.frame.temporary.insert(x.clone(), self.sources(&a[0]));
+                        }
                         if matches!(m.as_str(), "slice_mut" | "slice_u8_mut") {
+                            self.frame.temporary.insert(x.clone(), self.sources(&a[0]));
                             self.types.insert(x.clone(), "[u8]".into());
                         }
                         if let Some(ty) = m.strip_prefix("to_") {
@@ -2183,17 +2235,24 @@ impl P {
     fn recur_loop(&mut self, requires_value: bool) -> R<String> {
         self.need("(")?;
         let mut keys = vec![];
-        let mut restore = vec![];
+        let mark = self.mark();
         while !self.eat(")") {
             let name = self.take()?;
-            if self.vars.contains(&name) {
-                restore.push((name.clone(), self.load(&name)));
+            if keys.contains(&name) {
+                return Err(format!("duplicate loop parameter {name}"));
             }
-            if self.eat(":") {
-                self.ty()?;
-            }
+            let declared = if self.eat(":") {
+                Some(self.parsed_type()?)
+            } else {
+                None
+            };
             self.need("=")?;
+            let start = self.i;
             let init = self.expr(0)?;
+            let expected = declared.as_ref().and_then(|ty| self.known_type(ty));
+            self.expect_type(start, &init, expected.as_ref())?;
+            let ty = declared.or_else(|| self.fact(start, &init).map(|t| t.label()));
+            self.declare(&name, ty);
             self.save(&name, &init);
             keys.push(name);
             self.eat(",");
@@ -2203,22 +2262,20 @@ impl P {
         self.recur_args.insert(top.clone(), keys);
         self.jump(&top);
         self.label(&top);
-        self.loops.push((top.clone(), end.clone()));
-        self.block(false)?;
-        self.end_iter(end.clone());
+        self.begin_iter(top.clone(), end.clone(), None, false);
+        self.loop_body()?;
+        let result = self.end_iter()?;
         self.recur_args.remove(&top);
-        for (k, v) in restore {
-            self.save(&k, &v);
-        }
+        self.end_scope(mark);
         if self.vars.contains(&end) {
-            Ok(self.load(&end))
+            Ok(self.branch_result(&end, result))
         } else if requires_value {
             Err("loop needs a result".into())
         } else {
             Ok("0".into())
         }
     }
-    fn iter(&mut self, k: &str, it: &str) -> String {
+    fn iter(&mut self, k: &str, it: &str) {
         let idx = self.id();
         let top = self.id();
         let body = self.id();
@@ -2235,13 +2292,27 @@ impl P {
         self.save(k, &v);
         let next = self.val(&format!("add i64 {i}, 1"));
         self.save(&idx, &next);
-        self.loops.push((top, done.clone()));
-        done
+        self.begin_iter(top, done, Some(k), true);
     }
-    fn end_iter(&mut self, done: String) {
-        let (top, _) = self.loops.pop().unwrap();
-        self.jump(&top);
-        self.label(&done)
+    fn run_deferred(&mut self, start: usize) {
+        for (flag, body, on_error) in self.deferred.split_off(start).into_iter().rev() {
+            let mut active = self.load(&flag);
+            self.save(&flag, "0");
+            if on_error {
+                let err = self.rt("error", &[]);
+                let failed = self.cmp("ne", &err, "0");
+                active = self.val(&format!("and i64 {active}, {failed}"));
+            }
+            let run = self.id();
+            let next = self.id();
+            self.branch(&active, &run, &next);
+            self.label(&run);
+            let error = self.rt("catch", &[]);
+            self.body += &body;
+            self.rt("restore_error", &[&error]);
+            self.jump(&next);
+            self.label(&next);
+        }
     }
     fn write_back(&mut self) {
         for arg in self.mutable_args.clone() {
@@ -2632,7 +2703,7 @@ impl P {
                 let start = self.i;
                 let v = self.expr(0)?;
                 if tail {
-                    self.expect_type(start, &v, self.frame.result.as_ref())?;
+                    self.check_return(start, &v)?;
                     self.ret(&v)
                 }
             } else {
@@ -2708,12 +2779,10 @@ impl P {
         }
         let on_error = self.eat("errdefer");
         if on_error || self.eat("defer") {
-            if !self.loops.is_empty() {
-                return Err("defer in loop".into());
-            }
             let start = self.i;
             let flag = self.id();
             let before = self.frame.moved.clone();
+            let origins = self.frame.origins.clone();
             self.save(&flag, "1");
             let pos = self.body.len();
             let done = self.id();
@@ -2723,10 +2792,12 @@ impl P {
             } else {
                 self.expr(0)?;
             }
-            if self.t[start..self.i]
-                .iter()
-                .any(|(t, _)| matches!(t.as_str(), "defer" | "return" | "assert"))
-            {
+            if self.t[start..self.i].iter().any(|(t, _)| {
+                matches!(
+                    t.as_str(),
+                    "defer" | "errdefer" | "return" | "assert" | "break" | "continue" | "recur"
+                )
+            }) {
                 return Err("unsupported control flow in defer".into());
             }
             self.jump(&done);
@@ -2734,6 +2805,7 @@ impl P {
             self.catch = old;
             let body = self.body.split_off(pos);
             self.frame.moved = before;
+            self.frame.origins = origins;
             self.deferred.push((flag, body, on_error));
             return Ok(());
         }
@@ -2763,6 +2835,7 @@ impl P {
             let mark = self.mark();
             let c = self.condition()?;
             let before = self.frame.moved.clone();
+            let prior_aliases = self.frame.origins.clone();
             let y = self.id();
             let n = self.id();
             let end = self.id();
@@ -2770,6 +2843,7 @@ impl P {
             self.label(&y);
             self.block(yields)?;
             let then_moves = std::mem::replace(&mut self.frame.moved, before);
+            let then_aliases = std::mem::replace(&mut self.frame.origins, prior_aliases);
             self.end_scope(mark);
             self.jump(&end);
             self.label(&n);
@@ -2782,33 +2856,63 @@ impl P {
             }
             self.jump(&end);
             self.join_moves(then_moves);
+            borrow::merge(&mut self.frame.origins, then_aliases);
             self.label(&end);
             return Ok(());
         }
         if self.at(0) == "loop" && self.at(1) == "(" {
             self.i += 1;
+            let start = self.i;
             let v = self.recur_loop(false)?;
             if tail && self.at(0) == "}" {
+                self.check_return(start, &v)?;
                 self.ret(&v)
             }
             return Ok(());
         }
         if self.eat("recur") {
             self.need("(")?;
-            let values = self.args()?;
-            let top = self.loops.last().ok_or("recur outside loop")?.0.clone();
+            let top = self.loops.last().ok_or("recur outside loop")?.top.clone();
             let names = self
                 .recur_args
                 .get(&top)
                 .ok_or("recur outside parameterized loop")?
                 .clone();
+            let mut values = vec![];
+            while !self.eat(")") {
+                let param = names.get(values.len()).ok_or("recur arity")?;
+                let start = self.i;
+                let v = self.expr(0)?;
+                self.expect_type(
+                    start,
+                    &v,
+                    self.types
+                        .get(param)
+                        .and_then(|ty| self.known_type(ty))
+                        .as_ref(),
+                )?;
+                values.push(v);
+                if !self.eat(",") {
+                    self.need(")")?;
+                    break;
+                }
+            }
             if names.len() != values.len() {
                 return Err("recur arity".into());
             }
+            let recur = self.loops.last().unwrap().recur.clone();
             for (name, value) in names.iter().zip(values) {
-                self.save(name, &value);
+                let target = self.load(name);
+                self.reinitialize(&target, self.sources(&value));
+                if recur.is_some() {
+                    self.save(&format!(".next.{top}.{name}"), &value)
+                } else {
+                    self.save(name, &value);
+                }
             }
-            self.jump(&top);
+            self.check_back_edge()?;
+            self.frame.terminated = true;
+            self.jump(recur.as_ref().unwrap_or(&top));
             let dead = self.id();
             self.label(&dead);
             return Ok(());
@@ -2823,11 +2927,14 @@ impl P {
             let c = if cond { self.condition()? } else { "1".into() };
             self.branch(&c, &body, &end);
             self.label(&body);
-            self.loops.push((top, end.clone()));
-            self.block(false)?;
-            self.end_iter(end.clone());
+            self.begin_iter(top, end.clone(), None, cond);
+            self.loop_body()?;
+            let result = self.end_iter()?;
             if tail && self.at(0) == "}" && self.vars.contains(&end) {
-                let value = self.load(&end);
+                if let Some(t) = &self.frame.result {
+                    t.check(result.clone())?;
+                }
+                let value = self.branch_result(&end, result);
                 self.ret(&value);
             }
             return Ok(());
@@ -2841,25 +2948,33 @@ impl P {
             let it = self.expr(0)?;
             let mark = self.mark();
             self.bind_local(&k);
-            let h = self.iter(&k, &it);
-            self.block(false)?;
-            self.end_iter(h);
+            self.iter(&k, &it);
+            self.loop_body()?;
+            self.end_iter()?;
             self.end_scope(mark);
             return Ok(());
         }
         if self.eat("break") || self.eat("continue") {
             self.frame.terminated = true;
-            let (top, end) = self.loops.last().ok_or("loop")?.clone();
+            let state = self.loops.last().ok_or("loop")?;
+            let (top, end) = (state.top.clone(), state.done.clone());
             if self.t[self.i - 1].0 == "break"
                 && !matches!(self.at(0), "}" | ";" | "," | "")
                 && self.t[self.i - 1].1 == self.t[self.i].1
             {
+                let start = self.i;
                 let value = self.expr(0)?;
+                self.record_break(true, self.fact(start, &value))?;
                 self.save(&end, &value);
                 self.jump(&end);
                 let dead = self.id();
                 self.label(&dead);
                 return Ok(());
+            }
+            if self.t[self.i - 1].0 == "break" {
+                self.record_break(false, None)?
+            } else {
+                self.check_back_edge()?
             }
             self.jump(if self.t[self.i - 1].0 == "break" {
                 &end
@@ -2881,6 +2996,8 @@ impl P {
             let mut all_exit = true;
             let initial = self.frame.moved.clone();
             let mut merged = vec![];
+            let prior_aliases = self.frame.origins.clone();
+            let mut aliases = borrow::Origins::new();
             while !self.eat("}") {
                 let mark = self.mark();
                 let c = self.arm(&v)?;
@@ -2901,7 +3018,7 @@ impl P {
                     {
                         let start = self.i;
                         let v = self.expr(0)?;
-                        self.expect_type(start, &v, self.frame.result.as_ref())?;
+                        self.check_return(start, &v)?;
                         self.ret(&v)
                     } else {
                         self.stmt(false)?
@@ -2914,13 +3031,16 @@ impl P {
                 self.end_scope(mark);
                 if !exits {
                     merged.append(&mut self.frame.moved);
+                    borrow::merge(&mut aliases, std::mem::take(&mut self.frame.origins));
                 }
                 self.frame.moved = initial.clone();
+                self.frame.origins = prior_aliases.clone();
                 self.eat(",");
             }
             self.frame.terminated = all_exit;
             self.frame.moved.clear();
             self.join_moves(merged);
+            self.frame.origins = aliases;
             self.jump(&end);
             self.label(&end);
             return Ok(());
@@ -2937,7 +3057,7 @@ impl P {
             if self.frame.result.is_some() && self.i == start {
                 return Err("missing return value".into());
             }
-            self.expect_type(start, &v, self.frame.result.as_ref())?;
+            self.check_return(start, &v)?;
             self.frame.terminated = true;
             self.ret(&v);
             return Ok(());
@@ -3037,9 +3157,8 @@ impl P {
             }
             binding = true;
             if self.eat(":") {
-                declared = Some(self.type_name(0));
                 bytes = self.at(0) == "Vec" && self.at(2) == "u8";
-                self.ty()?
+                declared = Some(self.parsed_type()?);
             }
             self.need("=")?;
             lhs = Some(name)
@@ -3135,7 +3254,7 @@ impl P {
                     .or_else(|| self.fact(start, &v).map(|t| t.label()));
                 let origin = self.alias_origin(start, &v);
                 self.declare(&k, inferred);
-                if let Some(origin) = origin {
+                if !origin.is_empty() {
                     self.frame
                         .origins
                         .insert(self.frame.names[&k].clone(), origin);
@@ -3166,7 +3285,12 @@ impl P {
                     .as_ref(),
             )?;
             if op == "=" {
-                self.reinitialize(&v, self.alias_origin(rhs_start, &rhs));
+                let origins = if self.is_copy(&v) {
+                    vec![]
+                } else {
+                    self.alias_origin(rhs_start, &rhs)
+                };
+                self.reinitialize(&v, origins);
             }
             let val = if op == "=" {
                 rhs
@@ -3185,7 +3309,7 @@ impl P {
                 self.rt(&m, &[&a, &b, &val]);
             }
         } else if tail && self.at(0) == "}" {
-            self.expect_type(start, &v, self.frame.result.as_ref())?;
+            self.check_return(start, &v)?;
             self.ret(&v)
         }
         Ok(())
@@ -3202,7 +3326,6 @@ impl P {
     fn start(&mut self) {
         self.frame = semantics::Frame::default();
         self.types.clear();
-        self.callbacks.clear();
         self.vars.clear();
         self.roots.clear();
         self.mutable_args.clear();
@@ -3229,24 +3352,12 @@ impl P {
         self.save(".result", "0");
         self.jump(&self.exit.clone());
         self.label(&self.exit.clone());
-        for (flag, body, on_error) in std::mem::take(&mut self.deferred).into_iter().rev() {
-            let mut active = self.load(&flag);
-            if on_error {
-                let err = self.rt("error", &[]);
-                let failed = self.cmp("ne", &err, "0");
-                active = self.val(&format!("and i64 {active}, {failed}"));
-            }
-            let run = self.id();
-            let next = self.id();
-            self.branch(&active, &run, &next);
-            self.label(&run);
-            let error = self.rt("catch", &[]);
-            self.body += &body;
-            self.rt("restore_error", &[&error]);
-            self.jump(&next);
-            self.label(&next);
-        }
+        self.run_deferred(0);
         self.write_back();
+        for (idx, key) in std::mem::take(&mut self.frame.captures).iter().enumerate() {
+            let value = self.load(key);
+            self.rt("assign", &["%arg_env", &(idx + 1).to_string(), &value]);
+        }
         let mut result = self.load(".result");
         if self.returns.get(k).is_some_and(|ty| ty == "u32") {
             result = self.rt("to_u32", &[&result]);
@@ -3371,22 +3482,13 @@ impl P {
                 if k != "_" && args.contains(&k) {
                     return Err(format!("duplicate parameter {k}"));
                 }
-                let ty = self.type_name(1);
+                self.need(":")?;
+                let ty = self.parsed_type()?;
                 self.frame.params.push(self.known_type(&ty));
-                self.types.insert(k.clone(), ty);
-                if self.at(1) == "u32" {
+                if ty == "u32" {
                     self.u32s.insert(k.clone());
                 }
-                self.need(":")?;
-                if self.eat("|") {
-                    self.ty()?;
-                    self.need("|")?;
-                    self.need("->")?;
-                    self.ty()?;
-                    self.callbacks.insert(k.clone());
-                } else {
-                    self.ty()?;
-                }
+                self.types.insert(k.clone(), ty);
                 args.push(k);
                 self.eat(",");
             }
@@ -3397,8 +3499,24 @@ impl P {
             }
             let value = self.eat("->");
             if value {
-                self.frame.result = self.known_type(&self.type_name(0));
-                self.ty()?
+                if self.at(0) == "view" {
+                    let from = self
+                        .view_params
+                        .get(&name)
+                        .filter(|v| !v.is_empty())
+                        .ok_or("view result requires from clause")?;
+                    let allowed = from
+                        .iter()
+                        .map(|i| {
+                            args.get(*i)
+                                .cloned()
+                                .ok_or("invalid view source".to_owned())
+                        })
+                        .collect::<R<BTreeSet<_>>>()?;
+                    self.frame.return_sources = Some(allowed);
+                }
+                let result = self.parsed_type()?;
+                self.frame.result = self.known_type(&result);
             }
             self.frame.propagate = self.catch.clone();
             self.frame.contract = self.contracts.get(&name).cloned().unwrap_or_default();
@@ -3439,7 +3557,10 @@ mod effects;
 mod semantics;
 use semantics::{Scalar, Value};
 mod closure;
+mod generic;
 mod layer;
+mod loops;
+mod package;
 mod project;
 mod schema;
 mod service;
@@ -3453,14 +3574,14 @@ fn build() -> R<()> {
 
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" {
-        println!("bloodc <file-or-directory> [--entry namespace.main | --driver file.blood | --lib fn1,fn2 | --shared export1,export2 | --test filter] [--native host.o | --object] [--static] [--wasm] [--check]");
+        println!("bloodc <file-or-directory> [--package name | --entry namespace.main | --driver file.blood | --lib fn1,fn2 | --shared export1,export2 | --test filter] [--native host.o | --object] [--static] [--wasm] [--check]");
         return Ok(());
     }
     let mut modes = 0;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--entry" | "--lib" | "--driver" | "--shared" | "--test" => {
+            "--package" | "--entry" | "--lib" | "--driver" | "--shared" | "--test" => {
                 modes += 1;
                 i += 1;
                 if i == args.len() || args[i].starts_with("--") {

@@ -6,6 +6,9 @@ compiler:
 	cargo build --locked --release $(CARGO_FLAGS)
 test: all
 	sh tests/errors.sh
+	sh tests/packages.sh
+	./target/release/bloodc tests/advanced.blood
+	./target/program
 	./target/release/bloodc tests/regression.blood
 	./target/program
 	python3 assembly/verify.py "$(CURDIR)/target/bpack"
