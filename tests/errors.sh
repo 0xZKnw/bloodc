@@ -160,3 +160,4 @@ reject 'fn main()->u8{let x="s" let y=move x let f=ref ||->str{x} 0}' 'use after
 reject 'fn leak(a:str,b:str)->Option<view str> from{a}{.Some(b)} fn main()->u8{let y=leak("a","b") 0}' 'view escapes undeclared source'
 reject 'fn f(x:str)->view str from{x}{x} fn main()->u8{let x="x" let write=ref ||->u8{x="z";0} let y=f(x) write()}' 'while borrowed'
 reject 'fn f(x:str)->view str from{x}{x} fn main()->u8{let x="x" let y=f(x) let write=ref ||->u8{y="z";0} write()}' 'cannot modify view'
+reject 'fn main()->u8{let a="a" let b="b" let v:view str=a v=b b="no" 0}' 'while borrowed'

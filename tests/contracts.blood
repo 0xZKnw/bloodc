@@ -40,6 +40,10 @@ fn main() -> u8 {
         assert dec() == 29 && a == 29
     }
     assert read() == 8
+    let factory = ref || -> || -> u8 { ref || -> u8 { a += 1; a } }
+    let inner = factory()
+    assert inner() == 9 && a == 9
+    a = 8
     let first = counter(9)
     let second = counter(15)
     assert first() == 10 && second() == 16 && first() == 11
@@ -55,6 +59,8 @@ fn main() -> u8 {
     let caught = try { bad()? } catch { Stop {} => 7 }
     assert caught == 7 && a == 10
 
+    let increment = ref || -> u8 { caught += 1; caught }
+    assert increment() == 8 && caught == 8
     let raised = identity<|| -> u8 fails { Stop }>(|| -> u8 fails { Stop } { fail Stop {} })
     let fallback = run(raised) ?? 33
     assert fallback == 33
@@ -70,5 +76,9 @@ fn main() -> u8 {
     }
     s = "updated"
     assert s == "updated"
+    let current: view str = s
+    current = t
+    s = "released"
+    assert current == "world"
     0
 }

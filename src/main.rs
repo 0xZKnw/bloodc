@@ -3227,6 +3227,13 @@ impl P {
             if binding {
                 let name = lhs.as_deref().ok_or("missing binding")?;
                 self.declare(name, declared);
+                if view_binding {
+                    self.frame.view_slots.insert(self.frame.names[name].clone());
+                }
+                // The normal and catch paths must initialize the same cell.
+                if self.frame.shared_names.contains(name) {
+                    self.save_binding(name, "0");
+                }
             }
             return self.try_block(tail, lhs);
         }
@@ -3310,6 +3317,9 @@ impl P {
                 };
                 self.check_lifetime(&origin, None)?;
                 self.declare(&k, inferred);
+                if view_binding {
+                    self.frame.view_slots.insert(self.frame.names[&k].clone());
+                }
                 if !origin.is_empty() {
                     self.frame
                         .origins
@@ -3346,7 +3356,12 @@ impl P {
                     .as_ref(),
             )?;
             if op == "=" {
-                let origins = if self.is_copy(&v) {
+                let origins = if self
+                    .place(&v)
+                    .is_some_and(|p| self.frame.view_slots.contains(&p.slot))
+                {
+                    self.loan_sources(&rhs)
+                } else if self.is_copy(&v) {
                     vec![]
                 } else {
                     self.alias_origin(rhs_start, &rhs)

@@ -102,6 +102,7 @@ pub struct Frame {
     pub depth: usize,
     pub lifetimes: HashMap<String, usize>,
     pub view_args: BTreeSet<String>,
+    pub view_slots: BTreeSet<String>,
     pub cells: BTreeSet<String>,
     pub shared_names: BTreeSet<String>,
     pub optional_view: bool,

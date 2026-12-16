@@ -215,11 +215,15 @@ impl P {
         Ok(())
     }
     pub fn store_sources(&mut self, k: &str, v: &str) -> R<()> {
-        let aliases = self.sources(v);
+        let slot = self.frame.names.get(k).map_or(k, String::as_str);
+        let aliases = if self.frame.view_slots.contains(slot) {
+            self.loan_sources(v)
+        } else {
+            self.sources(v)
+        };
         if aliases.is_empty() {
             return Ok(());
         }
-        let slot = self.frame.names.get(k).map_or(k, String::as_str);
         if self.frame.names.contains_key(k) {
             self.check_lifetime(&aliases, Some(slot))?;
         } else {
