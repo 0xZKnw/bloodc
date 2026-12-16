@@ -141,6 +141,21 @@ fn unpack(ws: Workspace, root: str, d: Blob) needs { std.sys.Fs, std.sys.Env, st
 /// Establish a private mount namespace once per build. An ordinary user
 /// maps just their own IDs. Restricted hosts take the extraction path.
 fn private_mounts() -> bool needs { LinuxBuild, std.os.Libc } fails { Invalid } {
+    if !std.os.linux() { return false }
+    // A host can allow unshare but deny the following UID/GID mappings.
+    // Probe in a child before irreversibly changing the builder's namespace.
+    if LinuxBuild.uid() != 0 {
+        let pid = LinuxBuild.fork() ?? return false
+        if pid == 0 {
+            let ready = setup_mounts() ?? false
+            LinuxBuild.quit(if ready { 0 } else { 1 })
+        }
+        if (reap(pid) ?? 1) != 0 { return false }
+    }
+    setup_mounts()?
+}
+
+fn setup_mounts() -> bool needs { LinuxBuild, std.os.Libc } fails { Invalid } {
     let uid = LinuxBuild.uid()
     let gid = LinuxBuild.gid()
     let flags: i32 = if uid == 0 { 0x20000 } else { 0x10020000 }
