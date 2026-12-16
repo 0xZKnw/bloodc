@@ -88,7 +88,7 @@ fn spawn(op: &str, args: &[V]) -> io::Result<V> {
     let (&owner, rest) = args.split_first().ok_or_else(invalid)?;
     let id = get(owner, "@handle");
     // SAFETY: only initialized actions and attributes live in the maps.
-    // The maps are borrowed only for the syscall. posix_spawn copies the
+    // The maps are borrowed only for the syscall. posix_spawnp copies the
     // argument vector and all pointer targets are live until it returns.
     let status = unsafe {
         match (op, rest) {
@@ -198,7 +198,7 @@ fn spawn(op: &str, args: &[V]) -> io::Result<V> {
                     let (Some(f), Some(a)) = (s.actions.get(&files), s.attrs.get(&attrs)) else {
                         return libc::EINVAL;
                     };
-                    libc::posix_spawn(
+                    libc::posix_spawnp(
                         &mut pid,
                         exe.as_ptr(),
                         &f.0,
@@ -604,4 +604,47 @@ fn supervisor_reaps_child_and_captures_output() {
     assert_eq!(text(get(out, "stdout")), "test\n");
     assert_eq!(get(get(out, "status"), "code"), 0);
     assert!(supervise("std.sys.PipeChild.close", child, NONE).is_err());
+}
+
+#[test]
+fn spawn_resolves_bare_names_and_preserves_explicit_paths() {
+    let actions = obj();
+    let attrs = obj();
+    assert_eq!(spawn("actions_init", &[actions]).unwrap(), 0);
+    assert_eq!(spawn("attrs_init", &[attrs]).unwrap(), 0);
+    for (name, success) in [
+        ("true", true),
+        ("/usr/bin/true", true),
+        ("./missing-bloodc-dir/true", false),
+    ] {
+        let pid = obj();
+        let program = string(name);
+        let rc = spawn(
+            "spawn_attrs",
+            &[
+                pid,
+                program,
+                actions,
+                attrs,
+                list(vec![program]),
+                list(vec![]),
+            ],
+        )
+        .unwrap();
+        if success {
+            assert_eq!(rc, 0);
+            let child = get(pid, "value") as libc::pid_t;
+            assert!(child > 0);
+            let mut status = 0;
+            // SAFETY: this test owns the child and provides writable status storage.
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+            assert!(libc::WIFEXITED(status));
+            assert_eq!(libc::WEXITSTATUS(status), 0);
+        } else {
+            assert_eq!(rc, libc::ENOENT as V);
+            assert_eq!(get(pid, "value"), NONE);
+        }
+    }
+    assert_eq!(spawn("attrs_destroy", &[attrs]).unwrap(), 0);
+    assert_eq!(spawn("actions_destroy", &[actions]).unwrap(), 0);
 }

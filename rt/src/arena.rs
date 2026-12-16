@@ -8,7 +8,7 @@ pub(super) struct Roots {
     bases: Vec<usize>,
     bindings: Vec<usize>,
     #[cfg(unix)]
-    marks: Vec<V>,
+    marks: Vec<(V, usize)>,
     slots: Vec<V>,
     pub(super) free: Vec<usize>,
     next: usize,
@@ -34,7 +34,7 @@ pub extern "C" fn bc_enter(count: u32) {
         s.roots.bases.push(base);
         s.roots.bindings.push(s.bindings.len());
         #[cfg(unix)]
-        s.roots.marks.push(s.tasks.next);
+        s.roots.marks.push((s.tasks.next, s.held.len()));
         s.roots.slots.resize(base + count as usize, 0);
     });
 }
@@ -50,8 +50,11 @@ pub extern "C" fn bc_root(slot: u32, value: V) {
 #[no_mangle]
 pub extern "C" fn bc_leave() {
     #[cfg(unix)]
-    if let Some(mark) = with(|s| s.roots.marks.pop().filter(|_| !s.tasks.jobs.is_empty())) {
-        tasks::drain(mark);
+    if let Some((mark, locks)) = with(|s| s.roots.marks.pop()) {
+        shared::unwind(locks);
+        if with(|s| !s.tasks.jobs.is_empty()) {
+            tasks::drain(mark);
+        }
     }
     with(|s| {
         let mark = s.roots.bindings.pop().unwrap();
@@ -82,6 +85,7 @@ fn collect(s: &mut State) {
     }
     #[cfg(unix)]
     {
+        todo.extend(s.held.iter().map(|h| h.value));
         todo.extend(s.attrs.keys());
         todo.extend(s.sockets.keys());
         todo.extend(s.supervisor.children.keys());

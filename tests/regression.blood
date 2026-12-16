@@ -20,7 +20,45 @@ fn scoped() -> u64 {
     }
 }
 
+fn increment(n:std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(n, |mut counter: u64| -> u64 {
+        counter += 1
+        counter
+    })
+}
+
+fn test_shared() -> u8 {
+    let count = std.sync.Shared.new_mutex<u64>(0u64)
+    scope {
+        let a = fork { increment(count) }
+        let b = fork { increment(count) }
+        let x = a.join_ok() ?? 0u64
+        let y = b.join_ok() ?? 0u64
+        assert x+y == 3
+        assert increment(count) == 3
+    }
+    0u8
+}
+
+fn test_options() -> u8 {
+    let absent: Option<Option<u64>> = .Some(.None)
+    assert absent.is_some()
+    assert (absent ?? .Some(1u64)).is_none()
+    let nested: Option<Option<Option<u64>>> = .Some(absent)
+    assert nested.get().is_some()
+    assert nested.get().get().is_none()
+    let flag: Option<bool> = .Some(false)
+    assert (flag ?? true) == false
+    let zero: Option<u64> = .Some(0u64)
+    assert (zero ?? 5u64) == 0
+    let name: Option<str> = .Some("ok")
+    assert (name ?? "missing") == "ok"
+    0u8
+}
+
 pub fn main() -> u8 {
+    assert test_options() == 0
+    assert test_shared() == 0
     assert execute_plan(attributes(20)) == 42
     assert (std.text.strip_suffix("abcβ", "β") ?? "") == "abc"
     assert (std.text.strip_suffix("abc", "") ?? "") == "abc"

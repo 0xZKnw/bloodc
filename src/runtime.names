@@ -90,6 +90,7 @@ max
 message
 min
 neg
+new_mutex
 notify_all
 obj
 object_keys

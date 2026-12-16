@@ -549,6 +549,14 @@ impl P {
             return Ok(v);
         }
     }
+    fn wrap_some(&mut self, inner: &str) -> String {
+        let v = self.rt("some", &[inner]);
+        if let Some(ty) = self.types.get(inner).cloned() {
+            self.types.insert(v.clone(), ty);
+        }
+        v
+    }
+
     fn user_call(&mut self, z: String, mut receiver: Option<(String, bool)>) -> R<String> {
         let mut a = vec![];
         let mut resets = vec![];
@@ -888,9 +896,19 @@ impl P {
                         };
                         self.eat(",");
                         self.need("}")?;
-                        v
+                        self.wrap_some(&v)
                     }
-                    "Some" => self.expr(10)?,
+                    "Some" => {
+                        let v = if self.eat("(") {
+                            let inner = self.expr(0)?;
+                            self.eat(",");
+                            self.need(")")?;
+                            inner
+                        } else {
+                            self.expr(10)?
+                        };
+                        self.wrap_some(&v)
+                    }
                     _ if self.at(0) == "{"
                         && (matches!(self.at(2), ":" | ",")
                             || self.at(2) == "}" && self.vars.contains(self.at(1))) =>
@@ -1109,7 +1127,7 @@ impl P {
                 }
                 if k == "std.sync.Shared.new_mutex" {
                     self.skip("<", ">")?;
-                    k = "ref".into();
+                    k = if self.wasm { "ref" } else { "new_mutex" }.into();
                 }
                 if (k == "std.tasks.Task.join" || k.starts_with("std.hot.")) && self.at(0) == "<" {
                     self.skip("<", ">")?;
@@ -1243,7 +1261,7 @@ impl P {
                     self.need(":")?;
                     let v = self.expr(0)?;
                     self.need("}")?;
-                    v
+                    self.wrap_some(&v)
                 } else if let Some(name) = k.strip_prefix("std.Ordering.") {
                     self.lit(&format!("Ordering.{name}"))
                 } else if matches!(
@@ -1887,7 +1905,12 @@ impl P {
             if matches!(op.as_str(), "??" | "||" | "&&") {
                 let end = self.id();
                 let rhs = self.id();
-                self.save(&end, &x);
+                if op == "??" {
+                    let inner = self.rt("option_inner", &[&x]);
+                    self.save(&end, &inner);
+                } else {
+                    self.save(&end, &x);
+                }
                 if op == "??" {
                     let none = self.cmp("eq", &x, "-1");
                     let error = self.rt("error", &[]);
@@ -2090,7 +2113,8 @@ impl P {
             self.eat(",");
             self.need("}")?;
             if key != ".." {
-                self.save(&key, v);
+                let inner = self.rt("option_inner", &[v]);
+                self.save(&key, &inner);
             }
             return Ok(self.cmp("ne", v, "-1"));
         }
@@ -2633,7 +2657,8 @@ impl P {
                 self.block(false)?;
                 self.jump(&yes);
                 self.label(&yes);
-                self.save(&name, &value);
+                let inner = self.rt("option_inner", &[&value]);
+                self.save(&name, &inner);
                 return Ok(());
             }
             if self.eat(".") {

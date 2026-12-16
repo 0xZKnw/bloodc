@@ -172,7 +172,10 @@ impl P {
         } else {
             None
         };
-        let inner = self.rt("deref", &[&cell]);
+        let inner = self.rt(if self.wasm { "deref" } else { "mutex_enter" }, &[&cell]);
+        if !self.wasm {
+            self.check();
+        }
         self.save(&key, &inner);
         let result = if value {
             self.value_block()?
@@ -181,7 +184,10 @@ impl P {
             "0".into()
         };
         let updated = self.load(&key);
-        self.rt("update", &[&cell, &updated]);
+        self.rt(
+            if self.wasm { "update" } else { "mutex_leave" },
+            &[&cell, &updated],
+        );
         if let Some(old) = prev {
             self.save(&key, &old);
         }

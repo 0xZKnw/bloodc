@@ -159,6 +159,7 @@ pub(super) fn to_json(id: V, depth: usize) -> io::Result<Value> {
         return Ok(Value::from(id));
     }
     Ok(match access(id, |o| o.clone()) {
+        Obj::NestedNone(_) => Value::Null,
         Obj::F(n) => Value::from(n),
         Obj::Int(n) => serde_json::to_value(n)?,
         Obj::S(s) => Value::String(s),

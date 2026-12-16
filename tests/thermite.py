@@ -60,6 +60,22 @@ def main():
         assert json.loads(run("status"))["resources"] == 0
         assert json.loads(execute("psychoscript", "--eval", "return 6*7"))["value"] == 42
 
+        expr = "return new URL('/a?x=3', 'https://example.test/').href"
+        assert json.loads(execute("psychoscript", "--eval", expr))["value"] == "https://example.test/a?x=3"
+
+        # Distinguish a failed read from clean EOF and preserve the previous value.
+        args = [target / "thermite", "secret", "set", "sample", "--json"]
+        subprocess.run(args, cwd=work, env=env, input=b"synthetic", capture_output=True,
+                       check=True, timeout=30)
+        store = Path(work) / ".thermite/secrets.json"
+        before = store.read_bytes()
+        with (Path(work) / "write-only").open("wb") as stream:
+            result = subprocess.run(args, cwd=work, env=env, stdin=stream,
+                                    capture_output=True, timeout=30)
+        assert result.returncode == 1
+        assert json.loads(result.stdout)["diagnostics"][0]["code"] == "E_STDIN"
+        assert store.read_bytes() == before
+
     assert len(symbols) == len(set(symbols)) == 41
     subprocess.run([COMPILER, root, "--shared", ",".join(symbols), "--native", host], check=True)
     suffix = "dylib" if sys.platform == "darwin" else "so"

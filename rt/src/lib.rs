@@ -15,6 +15,8 @@ mod posix;
 #[cfg(unix)]
 mod process;
 #[cfg(unix)]
+mod shared;
+#[cfg(unix)]
 mod tasks;
 use numeric::{bits, int, integer};
 #[cfg(unix)]
@@ -41,11 +43,15 @@ const H: V = 1 << 63;
 enum Obj {
     #[cfg(unix)]
     Mailbox(std::sync::Arc<tasks::Mailbox>),
+    #[cfg(unix)]
+    Shared(std::sync::Arc<shared::Shared>),
     Sha512(Box<sha2::Sha512>),
     F(f64),
     Int(i128),
     Cell(V),
     S(String),
+    // Number of Some constructors around an absent innermost value.
+    NestedNone(u64),
     B(Vec<u8>),
     L(Vec<V>),
     M(Map<String, V>),
@@ -55,6 +61,8 @@ struct State {
     roots: arena::Roots,
     #[cfg(unix)]
     tasks: tasks::Tasks,
+    #[cfg(unix)]
+    held: Vec<shared::Held>,
     #[cfg(unix)]
     supervisor: process::Supervisor,
     #[cfg(unix)]
@@ -95,6 +103,22 @@ fn string(s: impl Into<String>) -> V {
 fn list(a: Vec<V>) -> V {
     new(Obj::L(a))
 }
+fn option_depth(v: V) -> Option<u64> {
+    if v == NONE {
+        return Some(0);
+    }
+    if v < H {
+        return None;
+    }
+    access(v, |o| {
+        if let Obj::NestedNone(n) = o {
+            Some(*n)
+        } else {
+            None
+        }
+    })
+}
+
 fn obj() -> V {
     new(Obj::M(Map::new()))
 }
@@ -142,6 +166,7 @@ fn equal(a: V, b: V) -> bool {
                 (Obj::S(x), Obj::S(y)) if x == y => (),
                 (Obj::B(x), Obj::B(y)) if x == y => (),
                 (Obj::Int(x), Obj::Int(y)) if x == y => (),
+                (Obj::NestedNone(x), Obj::NestedNone(y)) if x == y => (),
                 (Obj::F(x), Obj::F(y)) if x == y => (),
                 (Obj::L(x), Obj::L(y)) if x.len() == y.len() => {
                     if seen.insert((a, b)) {
@@ -181,6 +206,60 @@ fn bytes(a: V) -> Vec<u8> {
         _ => panic!("bytes"),
     })
 }
+// jv_string resumes scanning the same document after each string or
+// escape. Borrow its storage so looking for one byte never copies the input.
+fn find_escape<T: Copy + Into<V>>(data: &[T], start: V) -> V {
+    let mut i = start.min(data.len() as V) as usize;
+    while i < data.len() {
+        let c = data[i].into() as u8;
+        if matches!(c, 0..=31 | b'"' | b'\\') {
+            break;
+        }
+        i += 1;
+    }
+    i as V
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(8)]
+fn first_json_escape() {
+    let data: [u8; 6] = kani::any();
+    let start: u64 = kani::any();
+    let end = find_escape(&data, start);
+    assert!(end <= 6 && end >= start.min(6));
+    for (i, c) in data.into_iter().enumerate() {
+        let special = c < 32 || c == 34 || c == 92;
+        if i as u64 >= start && (i as u64) < end {
+            assert!(!special);
+        }
+        if i as u64 == end {
+            assert!(special);
+        }
+    }
+    kani::cover!(start == 0 && end == 5);
+    kani::cover!(start == u64::MAX && end == 6);
+}
+
+#[test]
+fn json_escape_offsets_and_backings() {
+    let data = b"a\\b\"c\n";
+    for id in [
+        new(Obj::B(data.to_vec())),
+        string(std::str::from_utf8(data).unwrap()),
+        list(data.iter().copied().map(V::from).collect()),
+    ] {
+        for (start, want) in [(0, 1), (1, 1), (2, 3), (4, 5), (5, 5), (6, 6), (V::MAX, 6)] {
+            assert_eq!(call("std.json.find_escape", id, start, 0).unwrap(), want);
+        }
+    }
+    assert_eq!(find_escape(b"", 0), 0);
+    for c in 0..=u8::MAX {
+        let expected = if c < 32 || c == 34 || c == 92 { 0 } else { 1 };
+        assert_eq!(find_escape(&[c], 0), expected);
+    }
+}
+
 fn len(a: V) -> V {
     access(a, |o| match o {
         Obj::S(s) => s.len(),
@@ -557,18 +636,17 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "to_i32" => int(integer(a).map_or_else(|| number(a) as i32, |x| x as i32) as i128),
         "to_u16" => integer(a).map_or_else(|| number(a) as u16, |x| x as u16) as V,
         "unwrap" if a == NONE => raise(set(obj(), "message", string("empty option"))),
-        "some" if a == NONE => set(obj(), "@some", NONE),
-        "some" => a,
-        "unwrap" | "option_inner" => {
-            if a >= H
-                && a != NONE
-                && access(a, |o| matches!(o,Obj::M(m) if m.contains_key("@some")))
-            {
-                get(a, "@some")
-            } else {
-                a
-            }
-        }
+        "some" => match option_depth(a) {
+            Some(n) => new(Obj::NestedNone(
+                n.checked_add(1).ok_or(io::ErrorKind::InvalidData)?,
+            )),
+            None => a,
+        },
+        "unwrap" | "option_inner" => match option_depth(a) {
+            Some(0 | 1) => NONE,
+            Some(n) => new(Obj::NestedNone(n - 1)),
+            None => a,
+        },
         "std.json.skip_value" => {
             let src = t();
             let input = src.get(b as usize..).ok_or(io::ErrorKind::InvalidInput)?;
@@ -701,15 +779,12 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                 val
             }
         }
-        "std.json.find_escape" => {
-            let bs = bytes(a);
-            bs.iter()
-                .enumerate()
-                .skip(b as usize)
-                .find(|(_, x)| **x == 34 || **x == 92 || **x < 32)
-                .map(|(i, _)| i)
-                .unwrap_or(bs.len()) as V
-        }
+        "std.json.find_escape" => access(a, |o| match o {
+            Obj::S(s) => Ok(find_escape(s.as_bytes(), b)),
+            Obj::B(v) => Ok(find_escape(v, b)),
+            Obj::L(v) => Ok(find_escape(v, b)),
+            _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
+        })?,
         "std.num.parse_f64_bytes" => match std::str::from_utf8(&bytes(a))
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
@@ -757,6 +832,12 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.sys.Stdio.is_tty" => yes(unsafe { libc::isatty(a as i32) == 1 }),
         "splitn" => list(t().splitn(c as usize, &u()).map(string).collect()),
 
+        #[cfg(unix)]
+        "new_mutex" => shared::create(a),
+        #[cfg(unix)]
+        "mutex_enter" => shared::acquire(a)?,
+        #[cfg(unix)]
+        "mutex_leave" => shared::release(a, b)?,
         "ref" => new(Obj::Cell(a)),
         "deref" => access(a, |o| {
             if let Obj::Cell(x) = o {
@@ -1084,21 +1165,17 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             c
         }
         "slice" => {
-            if matches_type_string(a) {
-                string(
-                    t().get(b as usize..c as usize)
-                        .ok_or(io::ErrorKind::InvalidInput)?,
-                )
-            } else {
-                let range = b as usize..c as usize;
-                let part = access(a, |o| match o {
-                    Obj::B(v) => v.get(range).map(|s| Obj::B(s.to_vec())),
-                    Obj::L(v) => v.get(range).map(|s| Obj::L(s.to_vec())),
-                    _ => None,
-                })
-                .ok_or(io::ErrorKind::InvalidInput)?;
-                new(part)
-            }
+            let from = usize::try_from(b).map_err(|_| io::ErrorKind::InvalidInput)?;
+            let to = usize::try_from(c).map_err(|_| io::ErrorKind::InvalidInput)?;
+            let range = from..to;
+            let part = access(a, |o| match o {
+                Obj::S(s) => s.get(range).map(|part| Obj::S(part.to_owned())),
+                Obj::B(v) => v.get(range).map(|s| Obj::B(s.to_vec())),
+                Obj::L(v) => v.get(range).map(|s| Obj::L(s.to_vec())),
+                _ => None,
+            })
+            .ok_or(io::ErrorKind::InvalidInput)?;
+            new(part)
         }
         "clone" => graph::duplicate(a),
         #[cfg(unix)]
@@ -1112,6 +1189,22 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         }
         "std.sys.Stdio.read_in" => {
             let mut buf = [0; 8192];
+            // Rust's stdin maps EBADF to EOF. The Blood reader must be
+            // able to distinguish a failed read from a valid empty input.
+            #[cfg(unix)]
+            let n = loop {
+                // SAFETY: buf is writable for exactly buf.len() bytes.
+                let n =
+                    unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+                if n >= 0 {
+                    break n as usize;
+                }
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            };
+            #[cfg(not(unix))]
             let n = io::stdin().read(&mut buf)?;
             access(a, |o| {
                 if let Obj::B(v) = o {
@@ -1931,4 +2024,26 @@ fn rmdir_keeps_nonempty_directory() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "value");
     fs::remove_file(path).unwrap();
     call("std.os.rmdir", dir, 0, 0).unwrap();
+}
+
+#[test]
+fn slice_respects_utf8_boundaries_and_retains_its_own_bytes() {
+    let source = string("aβc");
+    let part = call("slice", source, 1, 3).unwrap();
+    assert_eq!(text(part), "β");
+    assert_eq!(text(call("slice", source, 4, 4).unwrap()), "");
+    for (from, to) in [(1, 2), (2, 3), (3, 1), (0, 5), (0, V::MAX)] {
+        assert_eq!(
+            call("slice", source, from, to).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    access(source, |s| *s = Obj::S(String::new()));
+    assert_eq!(text(part), "β");
+    let buf = new(Obj::B(vec![1, 2, 3]));
+    assert_eq!(bytes(call("slice", buf, 1, 3).unwrap()), [2, 3]);
+    assert_eq!(
+        bytes(call("slice", list(vec![1, 2, 3]), 1, 3).unwrap()),
+        [2, 3]
+    );
 }
