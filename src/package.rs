@@ -145,6 +145,53 @@ impl Package {
         })
     }
 }
+// Resolve names within the dependency's own workspace, never by the order
+// that unrelated packages happened to be visited in.
+fn workspace_members(root: &Path, sandbox: Option<&Path>) -> R<HashMap<String, PathBuf>> {
+    let mut members = HashMap::new();
+    let workspace = root
+        .ancestors()
+        .take_while(|path| sandbox.is_none_or(|base| path.starts_with(base)))
+        .find(|p| p.join("workspace.blood").is_file());
+    if let Some(ws) = workspace {
+        let f = fields(&mut read(&ws.join("workspace.blood"))?, "Workspace")?;
+        let mut candidates = BTreeSet::new();
+        for member in list(&f, "members", |p| string(&p.take()?))? {
+            if let Some(base) = member.strip_suffix("/*") {
+                let dir = ws.join(base);
+                if sandbox.is_some()
+                    && Path::new(base).components().any(|c| {
+                        !matches!(
+                            c,
+                            std::path::Component::Normal(_) | std::path::Component::CurDir
+                        )
+                    })
+                {
+                    return Err("invalid remote workspace wildcard".into());
+                }
+                if !dir.exists() {
+                    continue;
+                }
+                for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+                    let path = entry.map_err(|e| e.to_string())?.path();
+                    if path.join("package.blood").is_file() {
+                        candidates.insert(path);
+                    }
+                }
+            } else {
+                candidates.insert(ws.join(member));
+            }
+        }
+        for dir in candidates {
+            let pkg = Package::load(&dir, sandbox)?;
+            if members.insert(pkg.name.clone(), pkg.dir).is_some() {
+                return Err(format!("duplicate package {}", pkg.name));
+            }
+        }
+    }
+    Ok(members)
+}
+
 #[derive(Default)]
 pub struct Graph {
     fetch: bool,
@@ -159,7 +206,13 @@ impl Graph {
     pub fn is_root(&self, path: &Path) -> bool {
         self.owners.get(path) == Some(&self.root)
     }
-    fn visit(&mut self, pkg: Package, active: &mut Vec<String>, sandbox: Option<&Path>) -> R<()> {
+    fn visit(
+        &mut self,
+        pkg: Package,
+        active: &mut Vec<String>,
+        sandbox: Option<&Path>,
+        members: &HashMap<String, PathBuf>,
+    ) -> R<()> {
         let name = pkg.name;
         if active.contains(&name) {
             active.push(name);
@@ -185,6 +238,7 @@ impl Graph {
                 return Err(format!("duplicate dependency {dep} in {name}"));
             }
             let mut boundary = sandbox.map(Path::to_owned);
+            let is_git = remote.is_some();
             let dir = if let Some(remote) = remote {
                 // A downloaded manifest cannot initiate another download or
                 // point to a local repository. Transitive pins must be cached.
@@ -201,11 +255,7 @@ impl Graph {
                 child
             } else if let Some(path) = path {
                 pkg.dir.join(path)
-            } else if let Some(dir) = self
-                .dirs
-                .get(&dep)
-                .filter(|dir| sandbox.is_none_or(|base| dir.starts_with(base)))
-            {
+            } else if let Some(dir) = members.get(&dep) {
                 dir.clone()
             } else if matches!(dep.as_str(), "http" | "tls" | "tar") {
                 continue;
@@ -216,7 +266,14 @@ impl Graph {
             if child.name != dep {
                 return Err(format!("expected package {dep}, found {}", child.name));
             }
-            self.visit(child, active, boundary.as_deref())?;
+            let remote_members;
+            let child_members = if is_git {
+                remote_members = workspace_members(&child.dir, boundary.as_deref())?;
+                &remote_members
+            } else {
+                members
+            };
+            self.visit(child, active, boundary.as_deref(), child_members)?;
         }
         active.pop();
         let mut files = vec![];
@@ -245,41 +302,12 @@ impl Graph {
             fetch,
             ..Self::default()
         };
-        let workspace = root
-            .ancestors()
-            .find(|p| p.join("workspace.blood").is_file());
-        if let Some(ws) = workspace {
-            let f = fields(&mut read(&ws.join("workspace.blood"))?, "Workspace")?;
-            let mut candidates = BTreeSet::new();
-            for member in list(&f, "members", |p| string(&p.take()?))? {
-                if let Some(base) = member.strip_suffix("/*") {
-                    let dir = ws.join(base);
-                    if !dir.exists() {
-                        continue;
-                    }
-                    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-                        let path = entry.map_err(|e| e.to_string())?.path();
-                        if path.join("package.blood").is_file() {
-                            candidates.insert(path);
-                        }
-                    }
-                } else {
-                    candidates.insert(ws.join(member));
-                }
-            }
-            for dir in candidates {
-                let pkg = Package::load(&dir, None)?;
-                if graph.dirs.insert(pkg.name.clone(), pkg.dir).is_some() {
-                    return Err(format!("duplicate package {}", pkg.name));
-                }
-            }
-        }
+        let members = workspace_members(&root, None)?;
         let pkg = if chosen.is_empty() || root.join("package.blood").is_file() {
             Package::load(&root, None)?
         } else {
             Package::load(
-                graph
-                    .dirs
+                members
                     .get(chosen)
                     .ok_or_else(|| format!("unknown workspace package {chosen}"))?,
                 None,
@@ -293,7 +321,7 @@ impl Graph {
             .entry
             .clone()
             .unwrap_or_else(|| format!("{}.main", pkg.name));
-        graph.visit(pkg, &mut vec![], None)?;
+        graph.visit(pkg, &mut vec![], None, &members)?;
         Ok(graph)
     }
 }

@@ -4,7 +4,7 @@ tool="$PWD/target/release/bloodc"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 cd "$root"
-mkdir -p repo/math/src repo/base app
+mkdir -p repo/math/src repo/libs/base repo/util app
 git init -q repo
 commit(){
     git -C repo add .
@@ -23,12 +23,15 @@ reject(){
     grep -F -- "$expected" log
 }
 echo 'namespace demo; fn main()->u8{assert math.answer()==42; 0}' >app/main.blood
-echo 'Package{name:"math",src:"src",deps:[Dep{name:"base",path:"../base"}]}' >repo/math/package.blood
+echo 'Workspace{members:["math","libs/*"]}' >repo/workspace.blood
+echo 'Package{name:"math",src:"src",deps:[Dep{name:"base"}]}' >repo/math/package.blood
 echo 'namespace math; pub fn answer()->u8{base.number()}' >repo/math/src/math.blood
-echo 'Package{name:"base"}' >repo/base/package.blood
-echo 'namespace base; pub fn number()->u8{42}' >repo/base/value.blood
+echo 'Package{name:"base",deps:[Dep{name:"util",path:"../../util"}]}' >repo/libs/base/package.blood
+echo 'Package{name:"util"}' >repo/util/package.blood
+echo 'namespace util; pub fn one()->u8{1}' >repo/util/one.blood
+echo 'namespace base; pub fn number()->u8{41+util.one()}' >repo/libs/base/value.blood
 rev=$(commit)
-echo 'namespace base; pub fn number()->u8{99}' >repo/base/value.blood
+echo 'namespace base; pub fn number()->u8{99}' >repo/libs/base/value.blood
 commit >/dev/null
 manifest main math
 reject "full 40-digit commit"
@@ -42,7 +45,7 @@ mv repo unavailable
 "$tool" app/package.blood
 ./target/program
 mv unavailable repo
-manifest "$rev" base
+manifest "$rev" libs/base
 reject "expected package math, found base"
 echo 'Package{name:"math",src:"../.."}' >repo/math/package.blood
 manifest "$(commit)" math

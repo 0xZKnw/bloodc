@@ -91,7 +91,7 @@ Git doit être installé. Dans le tableau `deps` de `package.blood`, une dépend
 
 La première commande autorise la récupération des dépendances Git déclarées localement. La seconde fonctionne hors ligne avec le cache `target/blood-deps` du répertoire courant. La révision doit être un identifiant de commit hexadécimal complet de 40 caractères. `subdir` est relatif à la racine du dépôt. Les URL HTTPS publiques et les dépôts locaux `file:///` sont pris en charge.
 
-Le résolveur extrait uniquement les fichiers Blood ordinaires. Il refuse les liens symboliques de sources et les chemins sortant du dépôt téléchargé. Les dépendances relatives dans ce dépôt sont résolues sur place. Les références Git transitives d'un manifeste téléchargé doivent déjà être en cache, et ce manifeste ne peut pas ouvrir de dépôt local. Utiliser uniquement des sources de confiance. Voir [le test sans réseau](tests/remote.sh).
+Le résolveur extrait uniquement les fichiers Blood ordinaires. Il refuse les liens symboliques de sources et les chemins sortant du dépôt téléchargé. Les dépendances par nom utilisent le fichier `workspace.blood` du dépôt téléchargé, y compris les motifs de répertoires. Les chemins relatifs restent dans ce dépôt. Les références Git transitives d'un manifeste téléchargé doivent déjà être en cache, et ce manifeste ne peut pas ouvrir de dépôt local. Utiliser uniquement des sources de confiance. Voir [le test sans réseau](tests/remote.sh).
 
 ### Périmètre restant
 
