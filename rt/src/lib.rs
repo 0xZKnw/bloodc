@@ -351,6 +351,9 @@ fn raise(e: V) -> V {
     with(|s| s.error = e);
     NONE
 }
+fn malformed_number() -> V {
+    raise(set(obj(), "@tag", string("std.Malformed")))
+}
 fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
     let t = || text(a);
     let u = || text(b);
@@ -423,10 +426,9 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             if !(2..=36).contains(&radix) {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            int(
-                u64::from_str_radix(&t(), radix as u32).map_err(|_| io::ErrorKind::InvalidInput)?
-                    as i128,
-            )
+            u64::from_str_radix(&t(), radix as u32)
+                .map(|v| int(v as i128))
+                .unwrap_or_else(|_| malformed_number())
         }
         "append_copy" => {
             let items = access(b, |o| o.clone());
@@ -657,9 +659,11 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                 _ => raise(set(obj(), "at", b)),
             }
         }
-        "std.num.parse_u64" | "std.text.parse_u64" => {
-            t().parse::<u64>().map(|n| int(n as i128)).unwrap_or(NONE)
-        }
+        "std.num.parse_u64" => t()
+            .parse::<u64>()
+            .map(|n| int(n as i128))
+            .unwrap_or_else(|_| malformed_number()),
+        "std.text.parse_u64" => t().parse::<u64>().map(|n| int(n as i128)).unwrap_or(NONE),
         "drop_front" => {
             if b > len(a) {
                 return Err(io::ErrorKind::InvalidInput.into());
@@ -790,9 +794,12 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             .and_then(|v| v.parse::<f64>().ok())
         {
             Some(f) => new(Obj::F(f)),
-            None => raise(set(obj(), "@tag", string("std.Malformed"))),
+            None => malformed_number(),
         },
-        "std.num.parse_f64" => t().parse::<f64>().map(|v| new(Obj::F(v))).unwrap_or(NONE),
+        "std.num.parse_f64" => t()
+            .parse::<f64>()
+            .map(|v| new(Obj::F(v)))
+            .unwrap_or_else(|_| malformed_number()),
         "is_str" => yes(a >= H && a != NONE && matches_type_string(a)),
         "std.json.object" => obj(),
         "finish" if a >= H && a != NONE => {

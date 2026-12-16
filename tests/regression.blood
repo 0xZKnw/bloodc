@@ -41,6 +41,12 @@ fn test_shared() -> u8 {
 }
 
 fn test_options() -> u8 {
+    let overflow: Option<u64> = try { .Some(std.num.parse_u64("18446744073709551616")?) } catch { _ => .None }
+    assert overflow.is_none()
+    assert (std.num.parse_u64("18446744073709551615") ?? 0u64) == 18446744073709551615u64
+    assert (std.num.parse_u64("invalid") ?? 37u64) == 37
+    let bad_float = try { std.num.parse_f64("1e-")?; false } catch { std.Malformed { .. } => true }
+    assert bad_float
     let absent: Option<Option<u64>> = .Some(.None)
     assert absent.is_some()
     assert (absent ?? .Some(1u64)).is_none()
