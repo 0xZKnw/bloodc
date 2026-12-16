@@ -252,8 +252,12 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
         .find(|a| a[0] == "--package")
         .map(|a| a[1].clone())
         .or_else(|| (root.file_name()?.to_str()? == "package.blood").then(String::new));
+    let fetch = std::env::args().skip(2).any(|s| s == "--fetch");
+    if fetch && selected.is_none() {
+        return Err("--fetch requires a package".into());
+    }
     let graph = selected
-        .map(|name| package::Graph::resolve(root, &name))
+        .map(|name| package::Graph::resolve(root, &name, fetch))
         .transpose()?;
     if let Some(graph) = &graph {
         paths.extend(graph.owners.keys().cloned())

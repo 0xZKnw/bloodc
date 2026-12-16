@@ -70,12 +70,28 @@ fn list<T>(map: &Fields, key: &str, item: impl Fn(&mut P) -> R<T>) -> R<Vec<T>> 
     Ok(values)
 }
 
+struct Dependency {
+    name: String,
+    path: Option<String>,
+    remote: Option<remote::Remote>,
+}
+
+fn confined(path: &Path, sandbox: Option<&Path>) -> R<PathBuf> {
+    let path = path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if sandbox.is_some_and(|root| !path.starts_with(root)) {
+        return Err("dependency path escapes repository".into());
+    }
+    Ok(path)
+}
+
 struct Package {
     dir: PathBuf,
     src: PathBuf,
     name: String,
     entry: Option<String>,
-    deps: Vec<(String, Option<String>)>,
+    deps: Vec<Dependency>,
 }
 fn named(f: &Fields) -> R<String> {
     property(f, "name")?
@@ -83,18 +99,42 @@ fn named(f: &Fields) -> R<String> {
         .ok_or("missing package name".into())
 }
 impl Package {
-    fn load(dir: &Path) -> R<Self> {
-        let dir = dir
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
+    fn load(dir: &Path, sandbox: Option<&Path>) -> R<Self> {
+        let dir = confined(dir, sandbox)?;
         let mut p = read(&dir.join("package.blood"))?;
         let f = fields(&mut p, "Package")?;
         let name = named(&f)?;
         let src = dir.join(property(&f, "src")?.as_deref().unwrap_or("."));
+        let src = if sandbox.is_some() {
+            confined(&src, sandbox)?
+        } else {
+            src
+        };
         let entry = property(&f, "entry")?;
         let deps = list(&f, "deps", |p| {
             let d = fields(p, "Dep")?;
-            Ok((named(&d)?, property(&d, "path")?))
+            let name = named(&d)?;
+            let path = property(&d, "path")?;
+            let remote = if let Some(url) = property(&d, "git")? {
+                if path.is_some() {
+                    return Err(format!("conflicting path and git for {name}"));
+                }
+                let remote = remote::Remote {
+                    url,
+                    rev: property(&d, "rev")?
+                        .ok_or("missing git rev")?
+                        .to_ascii_lowercase(),
+                    subdir: property(&d, "subdir")?.unwrap_or_default(),
+                };
+                remote.validate()?;
+                Some(remote)
+            } else {
+                if d.contains_key("rev") || d.contains_key("subdir") {
+                    return Err("rev and subdir require git".into());
+                }
+                None
+            };
+            Ok(Dependency { name, path, remote })
         })?;
         Ok(Self {
             dir,
@@ -107,6 +147,8 @@ impl Package {
 }
 #[derive(Default)]
 pub struct Graph {
+    fetch: bool,
+    snapshots: HashMap<String, remote::Snapshot>,
     root: String,
     pub entry: String,
     pub owners: HashMap<PathBuf, String>,
@@ -117,7 +159,7 @@ impl Graph {
     pub fn is_root(&self, path: &Path) -> bool {
         self.owners.get(path) == Some(&self.root)
     }
-    fn visit(&mut self, pkg: Package, active: &mut Vec<String>) -> R<()> {
+    fn visit(&mut self, pkg: Package, active: &mut Vec<String>, sandbox: Option<&Path>) -> R<()> {
         let name = pkg.name;
         if active.contains(&name) {
             active.push(name);
@@ -133,24 +175,48 @@ impl Graph {
         }
         active.push(name.clone());
         let mut edges = BTreeSet::new();
-        for (dep, path) in pkg.deps {
+        for Dependency {
+            name: dep,
+            path,
+            remote,
+        } in pkg.deps
+        {
             if !edges.insert(dep.clone()) {
                 return Err(format!("duplicate dependency {dep} in {name}"));
             }
-            let dir = if let Some(path) = path {
+            let mut boundary = sandbox.map(Path::to_owned);
+            let dir = if let Some(remote) = remote {
+                // A downloaded manifest cannot initiate another download or
+                // point to a local repository. Transitive pins must be cached.
+                if sandbox.is_some() && remote.url.starts_with("file:") {
+                    return Err("remote dependency cannot fetch local files".into());
+                }
+                if !self.snapshots.contains_key(&remote.rev) {
+                    let snapshot = remote::Snapshot::new(&remote, self.fetch && sandbox.is_none())?;
+                    self.snapshots.insert(remote.rev.clone(), snapshot);
+                }
+                let base = self.snapshots[&remote.rev].0.clone();
+                let child = base.join(&remote.subdir);
+                boundary = Some(base);
+                child
+            } else if let Some(path) = path {
                 pkg.dir.join(path)
-            } else if let Some(dir) = self.dirs.get(&dep) {
+            } else if let Some(dir) = self
+                .dirs
+                .get(&dep)
+                .filter(|dir| sandbox.is_none_or(|base| dir.starts_with(base)))
+            {
                 dir.clone()
             } else if matches!(dep.as_str(), "http" | "tls" | "tar") {
                 continue;
             } else {
                 return Err(format!("missing dependency {dep} of {name}"));
             };
-            let child = Package::load(&dir)?;
+            let child = Package::load(&dir, boundary.as_deref())?;
             if child.name != dep {
                 return Err(format!("expected package {dep}, found {}", child.name));
             }
-            self.visit(child, active)?;
+            self.visit(child, active, boundary.as_deref())?;
         }
         active.pop();
         let mut files = vec![];
@@ -169,13 +235,16 @@ impl Graph {
             _ => true,
         }
     }
-    pub fn resolve(root: &Path, chosen: &str) -> R<Self> {
+    pub fn resolve(root: &Path, chosen: &str, fetch: bool) -> R<Self> {
         // A bare "package.blood" has an empty parent until made absolute.
         let mut root = root.canonicalize().map_err(|e| e.to_string())?;
         if root.is_file() {
             root.pop();
         }
-        let mut graph = Self::default();
+        let mut graph = Self {
+            fetch,
+            ..Self::default()
+        };
         let workspace = root
             .ancestors()
             .find(|p| p.join("workspace.blood").is_file());
@@ -199,20 +268,21 @@ impl Graph {
                 }
             }
             for dir in candidates {
-                let pkg = Package::load(&dir)?;
+                let pkg = Package::load(&dir, None)?;
                 if graph.dirs.insert(pkg.name.clone(), pkg.dir).is_some() {
                     return Err(format!("duplicate package {}", pkg.name));
                 }
             }
         }
         let pkg = if chosen.is_empty() || root.join("package.blood").is_file() {
-            Package::load(&root)?
+            Package::load(&root, None)?
         } else {
             Package::load(
                 graph
                     .dirs
                     .get(chosen)
                     .ok_or_else(|| format!("unknown workspace package {chosen}"))?,
+                None,
             )?
         };
         if !chosen.is_empty() && pkg.name != chosen {
@@ -223,7 +293,7 @@ impl Graph {
             .entry
             .clone()
             .unwrap_or_else(|| format!("{}.main", pkg.name));
-        graph.visit(pkg, &mut vec![])?;
+        graph.visit(pkg, &mut vec![], None)?;
         Ok(graph)
     }
 }

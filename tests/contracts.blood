@@ -1,0 +1,74 @@
+struct Stop {}
+struct Count<T: Copy + Integer> { value: T }
+fn bounded<T: Integer + Copy>(x: T) -> T where T: Unsigned { x }
+fn map<A, B>(v: A, f: |A| -> B) -> B where A: Numeric, B: Eq { f(v) }
+fn identity<F: Callable>(f: F) -> F { f }
+
+service Read { fn n()->u8; }
+layer Fixed: Read { fn n()->u8 { 4 } }
+fn ask(f: || -> u8 needs { Read }) -> u8 needs { Read } { f() }
+fn reader() -> || -> u8 needs { Read } { || -> u8 needs { Read } { Read.n() } }
+fn invoke(f: || -> u8 fails { Stop }) -> u8 fails { Stop } { f()? }
+fn counter(start: u8) -> || -> u8 { ref || -> u8 { start += 1; start } }
+
+fn choose<T: Eq>(x: T) -> view T from { x } { x }
+fn maybe(a: str, ok: bool) -> Option<view str> from { a } {
+    if ok { .Some(a) } else { .None }
+}
+fn run<T>(f: || -> T fails { Stop }) -> T where T: Integer fails { Stop } { f()? }
+fn lend(x: str) -> view str from { x } { x }
+fn pick(a: str, b: str, flag: bool) -> view str from { a, b } {
+    let v = if flag { let alias = a; alias } else { b }
+    lend(v)
+}
+fn main() -> u8 {
+    let box = Count<u8> { value: bounded(3u8) }
+    assert map(box.value, |n: u8| -> bool { n == 3 })
+    assert bounded<u16>(500) == 500
+    let a = 3u8
+    let inc = ref |x: u8| -> u8 { a += x; a }
+    let read = ref || -> u8 { a }
+    let old = || -> u8 { a }
+    assert inc(1) == 4
+    assert a == 4
+    a = 8
+    assert read() == 8
+    assert old() == 3
+    if true {
+        let a = 30u8
+        let dec = ref || -> u8 { a -= 1; a }
+        assert dec() == 29 && a == 29
+    }
+    assert read() == 8
+    let first = counter(9)
+    let second = counter(15)
+    assert first() == 10 && second() == 16 && first() == 11
+
+    let cb = reader()
+    provide { Fixed } {
+        assert cb() == 4
+        assert ask(cb) == 4
+    }
+    let bad = identity(ref || -> u8 fails { Stop } { a += 1; fail Stop {} })
+    let v = invoke(bad) ?? 42
+    assert v == 42 && a == 9
+    let caught = try { bad()? } catch { Stop {} => 7 }
+    assert caught == 7 && a == 10
+
+    let raised = identity<|| -> u8 fails { Stop }>(|| -> u8 fails { Stop } { fail Stop {} })
+    let fallback = run(raised) ?? 33
+    assert fallback == 33
+
+    let s = "hello"
+    let t = "world"
+    if true {
+        let v = lend(pick(choose(s), t, true))
+        let opt = maybe(t, true)
+        assert opt.is_some()
+        let alias = v
+        assert alias == "hello"
+    }
+    s = "updated"
+    assert s == "updated"
+    0
+}

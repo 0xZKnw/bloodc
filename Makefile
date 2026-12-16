@@ -7,6 +7,9 @@ compiler:
 test: all
 	sh tests/errors.sh
 	sh tests/packages.sh
+	sh tests/remote.sh
+	./target/release/bloodc tests/contracts.blood
+	./target/program
 	./target/release/bloodc tests/advanced.blood
 	./target/program
 	./target/release/bloodc tests/regression.blood

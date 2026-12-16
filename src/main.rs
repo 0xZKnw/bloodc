@@ -334,6 +334,25 @@ impl P {
             self.target(n)
         ))
     }
+    // Allocate before splitting control flow so all paths (including paths
+    // that skip creation of the closure) see the same representation.
+    fn save_binding(&mut self, k: &str, v: &str) {
+        if self.frame.shared_names.contains(k) {
+            let cell = self.rt("ref", &[v]);
+            self.install_cell(k, &cell);
+            if let Some(ty) = self.types.get(v).cloned() {
+                self.types.insert(k.into(), ty);
+            }
+        } else {
+            self.save(k, v)
+        }
+    }
+    fn install_cell(&mut self, k: &str, cell: &str) {
+        let slot = self.frame.names.get(k).cloned().unwrap_or_else(|| k.into());
+        self.frame.cells.remove(&slot);
+        self.save(k, cell);
+        self.frame.cells.insert(slot);
+    }
     fn save(&mut self, k: &str, v: &str) {
         if let Some(ty) = self.types.get(v).cloned() {
             self.types.insert(k.into(), ty);
@@ -341,6 +360,11 @@ impl P {
         self.vars.insert(k.into());
         let slot = self.frame.names.get(k).cloned().unwrap_or_else(|| k.into());
         let k = slot.as_str();
+        if self.frame.cells.contains(k) {
+            let cell = self.val(&format!("load i64, ptr %slot_{k}"));
+            self.rt("update", &[&cell, v]);
+            return;
+        }
         self.frame.slots.insert(slot.clone());
         self.root(k, v);
         self.emit(&format!("store i64 {v}, ptr %slot_{k}"))
@@ -355,7 +379,9 @@ impl P {
     }
     fn load(&mut self, k: &str) -> String {
         let slot = self.frame.names.get(k).map_or(k, String::as_str);
+        let shared = self.frame.cells.contains(slot);
         let v = self.val(&format!("load i64, ptr %slot_{slot}"));
+        let v = if shared { self.rt("deref", &[&v]) } else { v };
         if let Some(ty) = self.types.get(k).cloned() {
             self.types.insert(v.clone(), ty);
         }
@@ -638,12 +664,22 @@ impl P {
                 continue;
             }
             self.frame.block_value = self.fact(start, &v);
+            let aliases = self.sources(&v);
+            if !aliases.is_empty() {
+                self.frame.temporary.insert(v.clone(), aliases);
+            }
             self.need("}")?;
             return Ok(v);
         }
     }
     fn wrap_some(&mut self, inner: &str) -> String {
         let v = self.rt("some", &[inner]);
+        if !self.is_copy(inner) {
+            let origins = self.sources(inner);
+            if !origins.is_empty() {
+                self.frame.temporary.insert(v.clone(), origins);
+            }
+        }
         if let Some(ty) = self.types.get(inner).cloned() {
             self.types.insert(v.clone(), ty);
         }
@@ -656,6 +692,7 @@ impl P {
         let mut modes = vec![];
         let mut actuals = vec![];
         let mut borrowed = Vec::new();
+        let mut writes = vec![];
         let mut returned = vec![];
         let call_line = self.t[self.i - 1].1;
         while receiver.is_some() || !self.eat(")") {
@@ -675,7 +712,7 @@ impl P {
                 .get(&z)
                 .is_some_and(|indices| indices.contains(&a.len()))
             {
-                returned.extend(self.sources(&v));
+                returned.extend(self.loan_sources(&v));
             }
             actuals.push(actual.clone());
             modes.push(mutable);
@@ -689,6 +726,7 @@ impl P {
                 self.borrow_arg(&v, mutable, &mut borrowed)?;
             }
             if mutable {
+                writes.push(v.clone());
                 let cell = self.rt("ref", &[&v]);
                 if let Some(loc) = self.store.get(&v).cloned() {
                     resets.push((cell.clone(), loc));
@@ -703,6 +741,10 @@ impl P {
                 self.need(")")?;
                 break;
             }
+        }
+        // Diagnose overlapping arguments before checking outstanding views.
+        for value in writes {
+            self.check_mutable(&value)?;
         }
         let z = self.infer_instance(z, &actuals)?;
         self.check_call(&z)?;
@@ -886,13 +928,17 @@ impl P {
                     return Err("fork needs the native runtime".into());
                 }
                 let index = self.closures.len();
-                let env = self.captured_block(vec![], vec![], None)?;
+                let env = self.captured_block(vec![], vec![], None, false)?;
                 let name = &self.closures[index];
                 let value = self.val(&format!("call i64 @bc_spawn(ptr @b_{name}, i64 {env})"));
                 self.check();
                 value
             }
-            "|" | "||" => self.closure(z == "||")?,
+            "ref" if matches!(self.at(0), "|" | "||") => {
+                let nullary = self.take()? == "||";
+                self.closure(nullary, true)?
+            }
+            "|" | "||" => self.closure(z == "||", false)?,
             _ if self.types.get(&z).is_some_and(|ty| ty.starts_with('|')) && self.eat("(") => {
                 self.call_closure(&z)?
             }
@@ -2253,7 +2299,7 @@ impl P {
             self.expect_type(start, &init, expected.as_ref())?;
             let ty = declared.or_else(|| self.fact(start, &init).map(|t| t.label()));
             self.declare(&name, ty);
-            self.save(&name, &init);
+            self.save_binding(&name, &init);
             keys.push(name);
             self.eat(",");
         }
@@ -2289,7 +2335,7 @@ impl P {
         self.branch(&c, &body, &done);
         self.label(&body);
         let v = self.rt("index", &[it, &i]);
-        self.save(k, &v);
+        self.save_binding(k, &v);
         let next = self.val(&format!("add i64 {i}, 1"));
         self.save(&idx, &next);
         self.begin_iter(top, done, Some(k), true);
@@ -2578,6 +2624,7 @@ impl P {
             if let Some(t) = &expected {
                 t.check(joined.clone())?;
             }
+            self.store_sources(k, &v)?;
             self.save(k, &v);
         } else {
             self.block(tail)?
@@ -2711,6 +2758,7 @@ impl P {
             }
             self.end_scope(mark);
             if let (Some(k), Some(v)) = (&lhs, result) {
+                self.store_sources(k, &v)?;
                 self.save(k, &v);
             }
             self.jump(&end);
@@ -2965,6 +3013,7 @@ impl P {
                 let start = self.i;
                 let value = self.expr(0)?;
                 self.record_break(true, self.fact(start, &value))?;
+                self.store_sources(&end, &value)?;
                 self.save(&end, &value);
                 self.jump(&end);
                 let dead = self.id();
@@ -3071,6 +3120,7 @@ impl P {
         let mut bytes = false;
         let mut declared = None;
         let mut binding = false;
+        let mut view_binding = false;
         if self.eat("let") {
             self.eat("mut");
             if self.eat("(") {
@@ -3157,6 +3207,7 @@ impl P {
             }
             binding = true;
             if self.eat(":") {
+                view_binding = self.at(0) == "view";
                 bytes = self.at(0) == "Vec" && self.at(2) == "u8";
                 declared = Some(self.parsed_type()?);
             }
@@ -3252,7 +3303,12 @@ impl P {
                 let inferred = declared
                     .clone()
                     .or_else(|| self.fact(start, &v).map(|t| t.label()));
-                let origin = self.alias_origin(start, &v);
+                let origin = if view_binding {
+                    self.loan_sources(&v)
+                } else {
+                    self.alias_origin(start, &v)
+                };
+                self.check_lifetime(&origin, None)?;
                 self.declare(&k, inferred);
                 if !origin.is_empty() {
                     self.frame
@@ -3265,7 +3321,11 @@ impl P {
             } else {
                 v
             };
-            self.save(&k, &v);
+            if binding {
+                self.save_binding(&k, &v)
+            } else {
+                self.save(&k, &v)
+            }
             if let Some(ty) = declared {
                 self.types.insert(k, ty);
             }
@@ -3274,6 +3334,7 @@ impl P {
             "=" | "+=" | "-=" | "/=" | "*=" | "|=" | "&=" | "^="
         ) {
             let op = self.take()?;
+            self.check_write(&v)?;
             let rhs_start = self.i;
             let rhs = self.expr(0)?;
             self.expect_type(
@@ -3290,6 +3351,9 @@ impl P {
                 } else {
                     self.alias_origin(rhs_start, &rhs)
                 };
+                if let Some(place) = self.place(&v) {
+                    self.check_lifetime(&origins, Some(&place.slot))?;
+                }
                 self.reinitialize(&v, origins);
             }
             let val = if op == "=" {
@@ -3325,6 +3389,7 @@ impl P {
     }
     fn start(&mut self) {
         self.frame = semantics::Frame::default();
+        self.index_shared_names();
         self.types.clear();
         self.vars.clear();
         self.roots.clear();
@@ -3475,14 +3540,17 @@ impl P {
                 if mutable {
                     self.mutable_args.push(k.clone());
                     let v = self.rt("deref", &[&format!("%arg_{k}")]);
-                    self.save(&k, &v)
+                    self.save_binding(&k, &v)
                 } else {
-                    self.save(&k, &format!("%arg_{k}"))
+                    self.save_binding(&k, &format!("%arg_{k}"))
                 }
                 if k != "_" && args.contains(&k) {
                     return Err(format!("duplicate parameter {k}"));
                 }
                 self.need(":")?;
+                if self.at(0) == "view" {
+                    self.frame.view_args.insert(k.clone());
+                }
                 let ty = self.parsed_type()?;
                 self.frame.params.push(self.known_type(&ty));
                 if ty == "u32" {
@@ -3499,7 +3567,12 @@ impl P {
             }
             let value = self.eat("->");
             if value {
-                if self.at(0) == "view" {
+                self.frame.optional_view =
+                    self.at(0) == "Option" && self.at(1) == "<" && self.at(2) == "view";
+                if self.at(0) == "view"
+                    || self.frame.optional_view
+                    || self.view_params.contains_key(&name)
+                {
                     let from = self
                         .view_params
                         .get(&name)
@@ -3562,6 +3635,7 @@ mod layer;
 mod loops;
 mod package;
 mod project;
+mod remote;
 mod schema;
 mod service;
 mod shared;
@@ -3574,7 +3648,7 @@ fn build() -> R<()> {
 
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" {
-        println!("bloodc <file-or-directory> [--package name | --entry namespace.main | --driver file.blood | --lib fn1,fn2 | --shared export1,export2 | --test filter] [--native host.o | --object] [--static] [--wasm] [--check]");
+        println!("bloodc <file-or-directory> [--fetch] [--package name | --entry namespace.main | --driver file.blood | --lib fn1,fn2 | --shared export1,export2 | --test filter] [--native host.o | --object] [--static] [--wasm] [--check]");
         return Ok(());
     }
     let mut modes = 0;
@@ -3596,7 +3670,7 @@ fn build() -> R<()> {
                     return Err("--native expects a trusted .o file".into());
                 }
             }
-            "--static" | "--check" | "--object" => (),
+            "--static" | "--check" | "--object" | "--fetch" => (),
             "--wasm" => p.wasm = true,
             flag => return Err(format!("unknown flag {flag}")),
         }

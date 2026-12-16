@@ -32,6 +32,9 @@ impl Place {
 pub struct Alias {
     path: Vec<Option<String>>,
     source: Place,
+    loan: bool,
+    derived: bool,
+    shared_capture: bool,
 }
 pub type Origins = HashMap<String, Vec<Alias>>;
 pub fn merge(origins: &mut Origins, other: Origins) {
@@ -54,7 +57,11 @@ pub fn view_params(ts: &[project::Tok]) -> R<Option<Vec<usize>>> {
             break;
         }
         if ts[i].0 == "from" && ts.get(i + 1).is_some_and(|t| t.0 == "{") {
-            let names = ts[..end]
+            let start = ts[..end]
+                .iter()
+                .position(|t| t.0 == "(")
+                .ok_or("missing parameters")?;
+            let names = ts[start..end]
                 .windows(2)
                 .filter(|w| w[1].0 == ":")
                 .map(|w| &w[0].0)
@@ -76,19 +83,162 @@ pub fn view_params(ts: &[project::Tok]) -> R<Option<Vec<usize>>> {
     }
     Ok(None)
 }
+// An owner in an outer or identical scope outlives the destination.
+// usize::MAX marks an owner whose lexical scope already ended.
+fn expired_root(
+    mut origins: impl Iterator<Item = (bool, bool, usize)>,
+    target: usize,
+) -> Option<usize> {
+    origins.position(|(loan, root, owner)| loan && root && (owner == usize::MAX || owner > target))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(5)]
+fn lexical_loans() {
+    let entries: [(bool, bool, usize); 3] = kani::any();
+    let n: usize = kani::any();
+    let target: usize = kani::any();
+    kani::assume(n <= 3);
+    let result = expired_root(entries[..n].iter().copied(), target);
+    let mut valid = true;
+    for i in 0..3 {
+        let (borrowed, root, scope) = entries[i];
+        if i < n && borrowed && root {
+            if valid && !(scope != usize::MAX && target >= scope) {
+                assert_eq!(result, Some(i));
+                valid = false;
+            }
+        }
+    }
+    assert_eq!(valid, result.is_none());
+    kani::cover!(n == 3 && valid && entries[0].0 && entries[0].1 && entries[0].2 == target);
+    kani::cover!(result == Some(2) && entries[2].2 == usize::MAX);
+    kani::cover!(result == Some(1) && entries[1].2 != usize::MAX);
+}
+
 impl P {
+    // Only roots constrain the lifetime. Intermediate aliases may be
+    // shorter lived than both the original owner and the returned view.
+    pub fn loan_sources(&self, v: &str) -> Vec<Alias> {
+        self.sources(v)
+            .into_iter()
+            .filter(|a| !a.derived)
+            .map(|mut a| {
+                a.loan = true;
+                a
+            })
+            .collect()
+    }
+    pub fn capture_sources(&mut self, env: &str, v: &str, shared: bool) -> bool {
+        let captured = self
+            .sources(v)
+            .into_iter()
+            .filter(|a| a.loan || shared || a.shared_capture)
+            .map(|mut a| {
+                a.shared_capture |= shared;
+                a
+            })
+            .collect::<Vec<_>>();
+        let borrowed = captured.iter().any(|a| a.loan);
+        if !captured.is_empty() {
+            self.frame
+                .temporary
+                .entry(env.into())
+                .or_default()
+                .extend(captured);
+        }
+        borrowed
+    }
+    pub fn check_capture_call(&self, env: &str) -> R<()> {
+        if self
+            .sources(env)
+            .iter()
+            .any(|a| a.shared_capture && !a.loan)
+        {
+            self.check_write(env)?;
+        }
+        Ok(())
+    }
+    pub fn check_lifetime(&self, origins: &[Alias], target: Option<&str>) -> R<()> {
+        let depth = match target {
+            Some(slot) => self.frame.lifetimes.get(slot).copied().unwrap_or(0),
+            None => self.frame.depth,
+        };
+        let roots = origins.iter().map(|a| {
+            let owner = self
+                .frame
+                .lifetimes
+                .get(&a.source.slot)
+                .copied()
+                .unwrap_or(0);
+            (a.loan, !a.derived, owner)
+        });
+        if let Some(i) = expired_root(roots, depth) {
+            return Err(format!("view outlives source {}", origins[i].source.slot));
+        }
+        Ok(())
+    }
+    pub fn check_write(&self, v: &str) -> R<()> {
+        let Some(place) = self.place(v) else {
+            return Ok(());
+        };
+        if self.frame.view_args.contains(&place.slot) {
+            return Err(format!("cannot modify view {}", place.slot));
+        }
+        for (slot, aliases) in &self.frame.origins {
+            if !self
+                .frame
+                .lifetimes
+                .get(slot)
+                .is_some_and(|depth| *depth != usize::MAX)
+            {
+                continue;
+            }
+            for a in aliases.iter().filter(|a| a.loan) {
+                if slot == &place.slot {
+                    if !place.path.is_empty() && overlaps(&place.path, &a.path) {
+                        return Err("cannot modify through view".into());
+                    }
+                    continue;
+                }
+                if a.source.overlaps(&place)
+                    || self.sources(v).iter().any(|b| a.source.overlaps(&b.source))
+                {
+                    return Err(format!(
+                        "cannot modify {} while borrowed by {slot}",
+                        place.slot
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn store_sources(&mut self, k: &str, v: &str) -> R<()> {
+        let aliases = self.sources(v);
+        if aliases.is_empty() {
+            return Ok(());
+        }
+        let slot = self.frame.names.get(k).map_or(k, String::as_str);
+        if self.frame.names.contains_key(k) {
+            self.check_lifetime(&aliases, Some(slot))?;
+        } else {
+            self.check_lifetime(&aliases, None)?;
+        }
+        self.frame
+            .origins
+            .entry(slot.into())
+            .or_default()
+            .extend(aliases);
+        Ok(())
+    }
     pub fn check_return(&self, start: usize, value: &str) -> R<()> {
         self.expect_type(start, value, self.frame.result.as_ref())?;
         if let Some(allowed) = &self.frame.return_sources {
             let origins = self.sources(value);
             let mut found = false;
             for a in origins {
-                if self
-                    .frame
-                    .origins
-                    .get(&a.source.slot)
-                    .is_some_and(|v| !v.is_empty())
-                {
+                if a.derived {
                     continue;
                 }
                 if !allowed.contains(&a.source.slot) {
@@ -96,9 +246,11 @@ impl P {
                 }
                 found = true;
             }
-            if !found {
+            if !found && !(self.frame.optional_view && value == "-1") {
                 return Err("view has no declared source".into());
             }
+        } else if !self.is_copy(value) && self.sources(value).iter().any(|a| a.loan) {
+            return Err("borrowed value escapes without a from clause".into());
         }
         Ok(())
     }
@@ -133,12 +285,22 @@ impl P {
         None
     }
     pub fn sources(&self, value: &str) -> Vec<Alias> {
+        if let Some(aliases) = self.frame.temporary.get(value) {
+            return aliases.clone();
+        }
         let Some(place) = self.place(value) else {
-            return self.frame.temporary.get(value).cloned().unwrap_or_default();
+            return vec![];
         };
         let mut sources = vec![Alias {
             path: vec![],
             source: place.clone(),
+            loan: self.frame.view_args.contains(&place.slot),
+            shared_capture: false,
+            derived: self
+                .frame
+                .origins
+                .get(&place.slot)
+                .is_some_and(|v| v.iter().any(|a| overlaps(&a.path, &place.path))),
         }];
         if let Some(aliases) = self.frame.origins.get(&place.slot) {
             for alias in aliases {
@@ -154,6 +316,13 @@ impl P {
             }
         }
         sources
+    }
+    pub fn check_mutable(&self, value: &str) -> R<()> {
+        self.check_write(value)?;
+        if self.sources(value).iter().any(|a| a.loan) {
+            return Err("cannot mutably borrow a view".into());
+        }
+        Ok(())
     }
     pub fn borrow_arg(&self, value: &str, mutable: bool, loans: &mut Vec<(Place, bool)>) -> R<()> {
         let sources = self.sources(value);
@@ -173,7 +342,9 @@ impl P {
         Ok(())
     }
     pub fn alias_origin(&self, start: usize, value: &str) -> Vec<Alias> {
-        if self.t[start].0 == "move" || self.is_copy(value) {
+        if self.t[start].0 == "move" {
+            self.sources(value).into_iter().filter(|a| a.loan).collect()
+        } else if self.is_copy(value) {
             vec![]
         } else {
             self.sources(value)
@@ -239,6 +410,7 @@ impl P {
         }) {
             return Err(format!("use after move of {}", place.slot));
         } else if moving && !self.is_copy(v) {
+            self.check_write(v)?;
             self.frame.moved.push(place);
         }
         Ok(())

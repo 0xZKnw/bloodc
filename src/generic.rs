@@ -5,6 +5,7 @@ use project::Tok;
 
 struct Template {
     params: Vec<String>,
+    bounds: Vec<(usize, String)>,
     body: Vec<Tok>,
     formals: Vec<String>,
 }
@@ -15,7 +16,14 @@ pub struct Generics {
     pub instances: HashMap<String, (String, Vec<Tok>)>,
 }
 fn text(ts: &[Tok]) -> String {
-    ts.iter().map(|t| t.0.as_str()).collect()
+    let mut s = String::new();
+    for (token, _) in ts {
+        if matches!(token.as_str(), "needs" | "fails") {
+            s.push(' ');
+        }
+        s += token;
+    }
+    s
 }
 
 fn type_args(ts: &[Tok]) -> R<(Vec<String>, usize)> {
@@ -34,6 +42,8 @@ fn type_args(ts: &[Tok]) -> R<(Vec<String>, usize)> {
                 }
                 start = i + 1;
             }
+            "{" if matches!(ts[i - 1].0.as_str(), "needs" | "fails") => depth += 1,
+            "}" if depth > 0 => depth -= 1,
             "<" => depth += 1,
             ">" => depth -= 1,
             "|" | "||" => {
@@ -60,21 +70,122 @@ fn type_args(ts: &[Tok]) -> R<(Vec<String>, usize)> {
     }
     Err("unterminated type arguments".into())
 }
+// Bounds are conjunctions. Keep each one attached to the declaration's
+// parameter index so explicit and inferred applications take the same path.
+fn bounds(p: &mut P, index: usize, out: &mut Vec<(usize, String)>) -> R<()> {
+    loop {
+        let bound = p.take()?;
+        if !matches!(
+            bound.as_str(),
+            "Copy"
+                | "Numeric"
+                | "Integer"
+                | "Signed"
+                | "Unsigned"
+                | "Float"
+                | "Eq"
+                | "Ord"
+                | "Callable"
+        ) {
+            return Err(format!("unknown generic constraint {bound}"));
+        }
+        out.push((index, bound));
+        if !p.eat("+") {
+            return Ok(());
+        }
+    }
+}
+
+fn satisfies(bound: &str, ty: Option<Scalar>, copy: bool, callable: bool) -> bool {
+    use Scalar::*;
+    match bound {
+        "Copy" => copy || matches!(ty, Some(Int(..) | Float | Bool | Number)),
+        "Numeric" => matches!(ty, Some(Int(..) | Float | Number)),
+        "Integer" => matches!(ty, Some(Int(..))),
+        "Signed" => matches!(ty, Some(Int(true, _))),
+        "Unsigned" => matches!(ty, Some(Int(false, _))),
+        "Float" => ty == Some(Float),
+        "Eq" => ty.is_some(),
+        "Ord" => matches!(ty, Some(Int(..) | Float | Number)),
+        "Callable" => callable,
+        _ => false,
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn integer_constraints() {
+    let sign: bool = kani::any();
+    let width: u8 = kani::any();
+    let scalar = if kani::any() {
+        Some(Scalar::Int(sign, width))
+    } else {
+        Some(Scalar::Float)
+    };
+    let signed = satisfies("Signed", scalar, false, false);
+    let unsigned = satisfies("Unsigned", scalar, false, false);
+    assert!(!(signed && unsigned));
+    assert_eq!(
+        signed || unsigned,
+        satisfies("Integer", scalar, false, false)
+    );
+    assert_eq!(signed || unsigned, scalar != Some(Scalar::Float));
+    assert!(satisfies("Numeric", scalar, false, false) && satisfies("Copy", scalar, false, false));
+    kani::cover!(signed);
+    kani::cover!(unsigned);
+    kani::cover!(!signed && !unsigned);
+}
+
 impl Generics {
     pub fn register(&mut self, ts: &[Tok]) -> R<()> {
         let name = &ts[1].0;
-        let (params, len) = type_args(&ts[2..])?;
-        let mut seen = BTreeSet::new();
-        for param in &params {
-            if !param.starts_with(|c: char| c.is_ascii_alphabetic())
-                || param.contains(['.', '<'])
-                || !seen.insert(param)
-            {
+        let mut decl = P {
+            t: ts.to_vec(),
+            i: 3,
+            ..P::default()
+        };
+        let mut params = vec![];
+        let mut requirements = vec![];
+        loop {
+            let param = decl.take()?;
+            if !param.starts_with(|c: char| c.is_ascii_alphabetic()) || params.contains(&param) {
                 return Err(format!("invalid or duplicate type parameter {param}"));
             }
+            if decl.eat(":") {
+                bounds(&mut decl, params.len(), &mut requirements)?;
+            }
+            params.push(param);
+            if decl.eat(">") {
+                break;
+            }
+            decl.need(",")?;
         }
         let mut body = ts[..2].to_vec();
-        body.extend_from_slice(&ts[2 + len..]);
+        let start = decl.i;
+        while !matches!(decl.at(0), "" | "where" | "{") {
+            if matches!(decl.at(0), "needs" | "fails" | "from") && decl.at(1) == "{" {
+                decl.i += 1;
+                decl.skip("{", "}")?;
+            } else {
+                decl.i += 1;
+            }
+        }
+        body.extend_from_slice(&ts[start..decl.i]);
+        if decl.eat("where") {
+            loop {
+                let key = decl.take()?;
+                let index = params
+                    .iter()
+                    .position(|k| k == &key)
+                    .ok_or_else(|| format!("unknown type parameter {key}"))?;
+                decl.need(":")?;
+                bounds(&mut decl, index, &mut requirements)?;
+                if !decl.eat(",") {
+                    break;
+                }
+            }
+        }
+        body.extend_from_slice(&ts[decl.i..]);
         let mut formals = vec![];
         if ts[0].0 == "fn" {
             let mut parser = P {
@@ -98,6 +209,7 @@ impl Generics {
             name.clone(),
             Template {
                 params,
+                bounds: requirements,
                 body,
                 formals,
             },
@@ -122,8 +234,8 @@ impl Generics {
                 }
             }
         } else if formal.starts_with('|') && actual.starts_with('|') {
-            let (params, ret) = scan(formal)?.callback_parts()?;
-            let (args, out) = scan(actual)?.callback_parts()?;
+            let (params, ret, _) = scan(formal)?.callback_parts()?;
+            let (args, out, _) = scan(actual)?.callback_parts()?;
             for (p, t) in params.iter().zip(&args) {
                 self.infer(p, t, vars, bound)?;
             }
@@ -202,7 +314,7 @@ impl P {
         }
         if arg.starts_with('|') {
             let mut parser = scan(arg)?;
-            let (inputs, output) = parser.callback_parts()?;
+            let (inputs, output, _) = parser.callback_parts()?;
             if !parser.at(0).is_empty() {
                 return Err("invalid callback type".into());
             }
@@ -266,6 +378,22 @@ impl P {
                 tokens = vec![(arg.clone(), 0)]
             }
             binding.insert(param, tokens);
+        }
+        for (i, bound) in &template.bounds {
+            let arg = &key.1[*i];
+            let base = self
+                .generics
+                .instances
+                .get(arg)
+                .map_or(arg, |(base, _)| base);
+            let copy = self.copy_types.contains(base)
+                || self.copy_types.contains(&format!("{}.{base}", self.scope));
+            if !satisfies(bound, Scalar::parse(arg), copy, arg.starts_with('|')) {
+                return Err(format!(
+                    "{name}: {arg} does not satisfy {}: {bound}",
+                    template.params[*i]
+                ));
+            }
         }
         let mut ts = template.body[..2].to_vec();
         ts[1].0 = symbol.clone();

@@ -17,6 +17,14 @@ impl Contract {
         } else {
             0
         };
+        // An effect suffix on a returned callback belongs to the callback.
+        if ts.get(i + 1).is_some_and(|t| t.0 == "->")
+            && ts
+                .get(i + 2)
+                .is_some_and(|t| matches!(t.0.as_str(), "|" | "||"))
+        {
+            return out;
+        }
         while i + 1 < ts.len() {
             let set = match ts[i].0.as_str() {
                 "needs" => &mut out.needs,
@@ -143,16 +151,19 @@ impl P {
         if let Some((service, _)) = name.strip_prefix("route.").and_then(|s| s.rsplit_once('.')) {
             self.require_service(service)?;
         }
-        let Some(contract) = self.contracts.get(name) else {
+        let Some(contract) = self.contracts.get(name).cloned() else {
             return Ok(());
         };
+        self.check_contract(name, &contract)
+    }
+    pub fn check_contract(&mut self, name: &str, contract: &Contract) -> R<()> {
         for need in &contract.needs {
             self.require_service(need)
                 .map_err(|e| format!("{name}: {e}"))?;
         }
         if self.at(0) == "?" {
-            for error in contract.fails.clone() {
-                self.check_failure(&error)
+            for error in &contract.fails {
+                self.check_failure(error)
                     .map_err(|e| format!("{name}: {e}"))?;
             }
         } else if !contract.fails.is_empty() && self.at(0) != "??" && self.frame.try_depth == 0 {

@@ -50,7 +50,52 @@ Dans les boucles, `defer` et `errdefer` s’exécutent en ordre inverse à la so
 
 Avec `--package` ou un fichier `package.blood`, le résolveur suit les membres locaux de `workspace.blood`, les motifs `répertoire/*`, les dépendances nommées ou relatives et les champs `src` et `entry`. Il vérifie les cycles, les noms ambigus et les appels directs privés entre paquets. En l’absence de paquet local, `http`, `tls` et `tar` utilisent les primitives du runtime. La compilation classique par répertoire reste disponible pour les corpus sans manifestes complets.
 
-Les contraintes génériques, les durées de vie complexes, les captures par référence et les effets des appels indirects restent partiels. L’analyse des boucles peut refuser un déplacement sûr si la réinitialisation dépend du tour suivant. Le résolveur local ne télécharge pas de dépendances et ne valide pas toutes les capacités et autorisations FFI des manifestes.
+### Contraintes, vues et fermetures
+
+Les exemples de [tests/contracts.blood](tests/contracts.blood) décrivent les extensions prises en charge par BloodC. Le compilateur vérifie les contraintes lors de la spécialisation des fonctions et des structures, que les types soient explicites ou inférés.
+
+    fn count<T: Integer + Copy>(value: T) -> T where T: Unsigned { value }
+    fn choose<T: Eq>(value: T) -> view T from { value } { value }
+
+Les contraintes séparées par `+` doivent toutes être satisfaites. `Integer`, `Signed` et `Unsigned` portent sur les entiers de taille connue. `Float` désigne les flottants. `Numeric` et `Ord` couvrent les types numériques, `Eq` les scalaires reconnus, `Copy` les scalaires hors chaînes et les types marqués copiables, et `Callable` les signatures de fermeture. Les contraintes inconnues sont refusées.
+
+Une vue conserve la provenance des arguments désignés par `from`. Un emprunt peut passer par un alias, une branche ou une fermeture. Tant que la vue locale reste active, une écriture, un déplacement ou un emprunt mutable incompatible est refusé. Le contrôle porte aussi sur les paramètres `view`, sur les retours `Option<view T>` et sur le stockage d'une vue locale dans une variable de portée plus longue.
+
+    let n = 1u8
+    let next = ref || -> u8 { n += 1; n }
+    let read = ref || -> u8 { n }
+    assert next() == 2 && read() == 2 && n == 2
+
+Une fermeture ordinaire capture une valeur. Avec `ref`, les variables capturées utilisent des cellules partagées du runtime. Elles peuvent survivre à la fonction qui les a créées. Une capture ne prolonge pas la durée de vie autorisée d'une vue. Le partage concerne les appels dans la même tâche.
+
+    struct Stop {}
+    fn invoke(f: || -> u8 fails { Stop }) -> u8 fails { Stop } { f()? }
+    let bad = || -> u8 fails { Stop } { fail Stop {} }
+    let result = invoke(bad) ?? 42
+
+Les clauses `needs` et `fails` font partie de la signature d'une fermeture. Les effets sont contrôlés lors de la définition et à l'appel, y compris si la fermeture est un paramètre. Le compilateur compare les signatures avec leurs ensembles d'effets. Lorsqu'une fonction renvoie une fermeture, les clauses qui suivent le type de la fermeture décrivent cette dernière.
+
+### Dépendances Git
+
+Git doit être installé. Dans le tableau `deps` de `package.blood`, une dépendance peut cibler un commit précis. Voici le paquet JSON de Thermite.
+
+    Dep {
+        name: "jv",
+        git: "https://github.com/anomalyco/thermite.git",
+        rev: "cdf23f6282a770307c2e441a2bddd00e19e9dbf6",
+        subdir: "blood/pkg/jv"
+    }
+
+    ./target/release/bloodc demo/package.blood --fetch
+    ./target/release/bloodc demo/package.blood --check
+
+La première commande autorise la récupération des dépendances Git déclarées localement. La seconde fonctionne hors ligne avec le cache `target/blood-deps` du répertoire courant. La révision doit être un identifiant de commit hexadécimal complet de 40 caractères. `subdir` est relatif à la racine du dépôt. Les URL HTTPS publiques et les dépôts locaux `file:///` sont pris en charge.
+
+Le résolveur extrait uniquement les fichiers Blood ordinaires. Il refuse les liens symboliques de sources et les chemins sortant du dépôt téléchargé. Les dépendances relatives dans ce dépôt sont résolues sur place. Les références Git transitives d'un manifeste téléchargé doivent déjà être en cache, et ce manifeste ne peut pas ouvrir de dépôt local. Utiliser uniquement des sources de confiance. Voir [le test sans réseau](tests/remote.sh).
+
+### Périmètre restant
+
+Il n'y a pas de système général de traits personnalisés, de sous-typage des effets ou de preuve globale des durées de vie. L'analyse lexicale et celle des boucles peuvent refuser des programmes sûrs. Les captures complexes par motif, les dépendances par version ou registre et le contrôle exhaustif des capacités et des autorisations FFI restent incomplets.
 
 ### Construire Hex et Casket
 

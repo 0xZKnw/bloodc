@@ -99,6 +99,12 @@ pub fn integer(text: &str) -> R<(u64, Option<Scalar>)> {
 pub struct Frame {
     pub redirects: Vec<(String, String)>,
     pub captures: Vec<String>,
+    pub depth: usize,
+    pub lifetimes: HashMap<String, usize>,
+    pub view_args: BTreeSet<String>,
+    pub cells: BTreeSet<String>,
+    pub shared_names: BTreeSet<String>,
+    pub optional_view: bool,
     pub return_sources: Option<BTreeSet<String>>,
     pub pending_errors: HashMap<String, BTreeSet<String>>,
     pub element: Option<Value>,
@@ -146,6 +152,7 @@ impl P {
 
     pub fn bind_local(&mut self, name: &str) {
         let slot = format!("{name}.{}", self.id());
+        self.frame.lifetimes.insert(slot.clone(), self.frame.depth);
         let previous = self.frame.names.insert(name.into(), slot);
         self.frame.bindings.push(Binding {
             name: name.into(),
@@ -161,7 +168,9 @@ impl P {
         let before = self.frame.moved.clone();
         let aliases = self.frame.origins.clone();
         let outer = std::mem::take(&mut self.frame.terminated);
+        self.frame.depth += 1;
         let value = f(self)?;
+        self.frame.depth -= 1;
         if self.frame.terminated {
             self.frame.moved = before;
             self.frame.origins = aliases;
@@ -188,6 +197,7 @@ impl P {
             if let Some(slot) = self.frame.names.remove(&name) {
                 self.frame.moved.retain(|p| p.slot != slot);
                 self.frame.origins.remove(&slot);
+                self.frame.lifetimes.insert(slot, usize::MAX);
             }
             if let Some(slot) = previous {
                 self.frame.names.insert(name.clone(), slot);
