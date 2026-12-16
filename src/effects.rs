@@ -102,21 +102,44 @@ impl P {
             ))
         }
     }
-    pub fn check_failure(&self, ty: &str) -> R<()> {
+    pub fn same_error(&self, left: &str, right: &str) -> bool {
+        let canonical = |name: &str| {
+            let qualified = format!("{}.{name}", self.scope);
+            self.aliases
+                .get(&qualified)
+                .or_else(|| self.aliases.get(name))
+                .cloned()
+                .unwrap_or_else(|| {
+                    if name.contains('.')
+                        || self.records.contains_key(name)
+                        || self.scope.is_empty()
+                    {
+                        name.to_owned()
+                    } else {
+                        qualified
+                    }
+                })
+        };
+        left == right || canonical(left) == canonical(right)
+    }
+    pub fn check_failure(&mut self, ty: &str) -> R<()> {
+        if self.catch != self.frame.propagate {
+            self.frame
+                .pending_errors
+                .entry(self.catch.clone())
+                .or_default()
+                .insert(ty.to_owned());
+            return Ok(());
+        }
         let declared = &self.frame.contract.fails;
-        if self.catch == self.frame.propagate
-            && !declared.contains("TestFailure")
-            && !declared.contains(ty)
-            && !declared.contains(&format!("{}.{ty}", self.scope))
-            && !ty
-                .strip_prefix(&format!("{}.", self.scope))
-                .is_some_and(|short| declared.contains(short))
+        if !(self.test_filter.is_some() && declared.contains("TestFailure"))
+            && !declared.iter().any(|other| self.same_error(ty, other))
         {
             return Err(format!("unhandled error {ty}, add it to fails or catch it"));
         }
         Ok(())
     }
-    pub fn check_call(&self, name: &str) -> R<()> {
+    pub fn check_call(&mut self, name: &str) -> R<()> {
         if let Some((service, _)) = name.strip_prefix("route.").and_then(|s| s.rsplit_once('.')) {
             self.require_service(service)?;
         }
@@ -128,8 +151,8 @@ impl P {
                 .map_err(|e| format!("{name}: {e}"))?;
         }
         if self.at(0) == "?" {
-            for error in &contract.fails {
-                self.check_failure(error)
+            for error in contract.fails.clone() {
+                self.check_failure(&error)
                     .map_err(|e| format!("{name}: {e}"))?;
             }
         } else if !contract.fails.is_empty() && self.at(0) != "??" && self.frame.try_depth == 0 {

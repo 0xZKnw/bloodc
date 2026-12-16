@@ -88,6 +88,7 @@ fn test_patterns() -> u8 {
 }
 
 pub fn main() -> u8 {
+    assert recover() == 42
     assert check_places() == 0
     assert test_patterns() == 0
     let negative: i32 = -1i32
@@ -196,4 +197,18 @@ fn check_places() -> u8 {
     s="after"
     assert first=="before" && s=="after"
     0u8
+}
+
+struct NotReady { code:u8 }
+struct Offline { code:u8 }
+fn network_state() -> u8 fails { NotReady, Offline } {
+    fail Offline { code:42 }
+}
+
+fn recover() -> u8 {
+    let code:u8=try { network_state()? } catch {
+        NotReady { code } => 99u8,
+        Offline { code } => code,
+    }
+    code
 }

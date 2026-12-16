@@ -253,6 +253,9 @@ impl P {
             name.push_str(self.at(i + 1));
             i += 2;
         }
+        if name == "[" && matches!(self.at(i + 1), "]" | ";") {
+            return format!("[{}]", self.at(i));
+        }
         if name == "Vec" && self.at(i) == "<" {
             name = format!("Vec<{}>", self.type_name(i + 1));
         }
@@ -372,7 +375,11 @@ impl P {
             if let Some(ty) = self
                 .types
                 .get(a[0])
-                .and_then(|ty| ty.strip_prefix("Vec<")?.strip_suffix('>'))
+                .and_then(|ty| {
+                    ty.strip_prefix("Vec<")
+                        .and_then(|s| s.strip_suffix('>'))
+                        .or_else(|| ty.strip_prefix('[')?.strip_suffix(']'))
+                })
                 .map(str::to_owned)
             {
                 let inferred = ty
@@ -476,7 +483,9 @@ impl P {
                 if k.is_empty() {
                     self.lit("$")
                 } else if self.vars.contains(k) || self.constants.contains(k) {
-                    self.var(k)
+                    let v = self.var(k);
+                    self.use_place(&v, false)?;
+                    v
                 } else {
                     return Err(format!("unknown interpolated variable {k}"));
                 }
@@ -559,7 +568,9 @@ impl P {
                 self.eat(";");
                 continue;
             }
+            let start = self.i;
             let v = self.expr(0)?;
+            self.frame.block_value = self.fact(start, &v);
             if (self.eat(";") || self.t[self.i].1 > self.t[self.i - 1].1) && self.at(0) != "}" {
                 continue;
             }
@@ -603,7 +614,7 @@ impl P {
                 ))
             );
             if mutable || !(copied || self.is_copy(&v)) {
-                if let Some(place) = self.place(&v) {
+                if let Some(place) = self.borrowed_place(&v) {
                     place.borrow(mutable, &mut borrowed)?;
                 }
             }
@@ -1016,6 +1027,7 @@ impl P {
                 obj
             }
             "[" => {
+                let element = self.frame.element.take();
                 let a = self.rt("list", &[]);
                 while !self.eat("]") {
                     let comp = (0..)
@@ -1037,7 +1049,9 @@ impl P {
                         self.i = end;
                         break;
                     }
+                    let start = self.i;
                     let v = self.expr(0)?;
+                    self.expect_type(start, &v, element.as_ref())?;
                     if self.eat(";") {
                         let n = self.expr(0)?;
                         self.need("]")?;
@@ -1063,7 +1077,9 @@ impl P {
                 let end = self.id();
                 self.branch(&c, &y, &n);
                 self.label(&y);
+                self.frame.block_value = None;
                 let v = self.value_block()?;
+                let yes = self.frame.block_value.take();
                 self.save(&end, &v);
                 self.jump(&end);
                 self.label(&n);
@@ -1075,6 +1091,22 @@ impl P {
                 } else {
                     self.value_block()?
                 };
+                let no = self.frame.block_value.take();
+                if let (Some(a), Some(b)) = (&yes, &no) {
+                    if !matches!(a, Value::Integer(_)) {
+                        a.check(Some(b.clone()))?;
+                    } else if !matches!(b, Value::Integer(_)) {
+                        b.check(Some(a.clone()))?;
+                    }
+                    self.types.insert(
+                        end.clone(),
+                        if matches!(a, Value::Integer(_)) {
+                            b.label()
+                        } else {
+                            a.label()
+                        },
+                    );
+                }
                 self.save(&end, &v);
                 self.jump(&end);
                 self.join_moves(then_moves);
@@ -1789,7 +1821,17 @@ impl P {
                         "view_range" => m = "slice".into(),
                         _ => {}
                     }
-                    let mut a = self.args()?;
+                    let element = self.types.get(&x).and_then(|ty| self.element_type(ty));
+                    let mut a = if m == "push" && element.is_some() {
+                        let start = self.i;
+                        let v = self.expr(0)?;
+                        self.expect_type(start, &v, element.as_ref())?;
+                        self.eat(",");
+                        self.need(")")?;
+                        vec![v]
+                    } else {
+                        self.args()?
+                    };
                     a.insert(0, x.clone());
                     if matches!(
                         m.as_str(),
@@ -1852,6 +1894,16 @@ impl P {
                         self.store.insert(value.clone(), ("set".into(), x, field));
                         value
                     } else {
+                        if let Some(Value::Record(name)) =
+                            self.types.get(&x).and_then(|ty| self.known_type(ty))
+                        {
+                            if !self.records[&name]
+                                .windows(2)
+                                .any(|w| w[0].0 == m && w[1].0 == ":")
+                            {
+                                return Err(format!("{name}.{m}: unknown field"));
+                            }
+                        }
                         self.field(&x, &m)
                     }
                 }
@@ -2390,6 +2442,7 @@ impl P {
         } else {
             self.block(tail)?
         }
+        let mut pending = self.frame.pending_errors.remove(&catch).unwrap_or_default();
         self.catch = old;
         self.jump(&end);
         self.label(&catch);
@@ -2415,18 +2468,30 @@ impl P {
             while self.eat(".") {
                 typ = self.take()?
             }
+            if typ == "_" || typ.starts_with(|c: char| c.is_ascii_lowercase()) {
+                pending.clear();
+            } else {
+                let owner = variant
+                    .as_ref()
+                    .map_or(pattern.as_str(), |(name, _)| name.as_str());
+                pending.retain(|e| !self.same_error(e, owner));
+            }
             if typ.starts_with(|c: char| c.is_ascii_lowercase()) {
                 self.bind_local(&typ);
                 self.save(&typ, &e);
             }
             let next = self.id();
-            if variant.is_some() || pattern.starts_with("http.FetchError.") {
+            let record = self.known_type(&pattern);
+            if variant.is_some()
+                || pattern.starts_with("http.FetchError.")
+                || matches!(record, Some(Value::Record(_)))
+            {
                 let name = match variant {
                     Some((owner, _)) if matches!(owner.as_str(), "std.sys.Exit" | "std.Result") => {
                         typ.clone()
                     }
                     Some((owner, _)) => format!("{owner}.{typ}"),
-                    None => pattern,
+                    None => record.map_or(pattern, |t| t.label()),
                 };
                 let tag = self.lit(&name);
                 let actual = self.rt("variant", &[&e]);
@@ -2497,6 +2562,9 @@ impl P {
             self.jump(&end);
             self.label(&next);
             self.eat(",");
+        }
+        for error in pending {
+            self.check_failure(&error)?;
         }
         self.abort(&e);
         self.jump(&end);
@@ -2794,7 +2862,14 @@ impl P {
             if self.records.contains_key(&ty) || self.enums.contains(&ty) {
                 self.check_failure(&ty)?;
             }
-            let e = self.expr(0)?;
+            let mut e = self.expr(0)?;
+            if let Some(Value::Record(name)) = self.types.get(&e).and_then(|ty| self.known_type(ty))
+            {
+                self.check_failure(&name)?;
+                let tag = self.lit(&name);
+                e = self.rt("clone", &[&e]);
+                self.put(&e, "@tag", &tag);
+            }
             self.frame.terminated = true;
             self.abort(&e);
             return Ok(());
@@ -2967,6 +3042,9 @@ impl P {
             self.i += 2;
             self.rt("bytes", &["0"])
         } else {
+            if self.at(0) == "[" && self.at(2) != ":" {
+                self.frame.element = declared.as_deref().and_then(|ty| self.element_type(ty));
+            }
             self.expr(0)?
         };
         if let Some(k) = lhs {
@@ -2979,15 +3057,30 @@ impl P {
                     .as_ref(),
             )?;
             if binding {
-                let inferred = declared.or_else(|| self.fact(start, &v).map(|t| t.label()));
+                let inferred = declared
+                    .clone()
+                    .or_else(|| self.fact(start, &v).map(|t| t.label()));
+                let origin = if self.t[start].0 != "move" && !self.is_copy(&v) {
+                    self.borrowed_place(&v)
+                } else {
+                    None
+                };
                 self.declare(&k, inferred);
+                if let Some(origin) = origin {
+                    self.frame
+                        .origins
+                        .insert(self.frame.names[&k].clone(), origin);
+                }
             }
             let v = if self.u32s.contains(&k) {
                 self.rt("to_u32", &[&v])
             } else {
                 v
             };
-            self.save(&k, &v)
+            self.save(&k, &v);
+            if let Some(ty) = declared {
+                self.types.insert(k, ty);
+            }
         } else if matches!(
             self.at(0),
             "=" | "+=" | "-=" | "/=" | "*=" | "|=" | "&=" | "^="
@@ -2995,6 +3088,14 @@ impl P {
             let op = self.take()?;
             let rhs_start = self.i;
             let rhs = self.expr(0)?;
+            self.expect_type(
+                rhs_start,
+                &rhs,
+                self.types
+                    .get(&v)
+                    .and_then(|ty| self.known_type(ty))
+                    .as_ref(),
+            )?;
             if op == "=" {
                 self.reinitialize(&v);
             }
@@ -3005,11 +3106,6 @@ impl P {
             };
             let (m, a, b) = self.store.get(&v).ok_or("assignment target")?.clone();
             if m == "var" {
-                self.expect_scalar(
-                    rhs_start,
-                    &val,
-                    self.types.get(&a).and_then(|ty| Scalar::parse(ty)),
-                )?;
                 let val = if self.u32s.contains(&a) {
                     self.rt("to_u32", &[&val])
                 } else {
@@ -3017,11 +3113,6 @@ impl P {
                 };
                 self.save(&a, &val)
             } else {
-                self.expect_scalar(
-                    rhs_start,
-                    &val,
-                    self.types.get(&v).and_then(|ty| Scalar::parse(ty)),
-                )?;
                 self.rt(&m, &[&a, &b, &val]);
             }
         } else if tail && self.at(0) == "}" {

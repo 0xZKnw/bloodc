@@ -89,6 +89,10 @@ pub fn integer(text: &str) -> R<(u64, Option<Scalar>)> {
 
 #[derive(Default)]
 pub struct Frame {
+    pub pending_errors: HashMap<String, BTreeSet<String>>,
+    pub element: Option<Value>,
+    pub block_value: Option<Value>,
+    pub origins: HashMap<String, borrow::Place>,
     pub contract: effects::Contract,
     pub propagate: String,
     pub try_depth: usize,
@@ -168,6 +172,7 @@ impl P {
             } = binding;
             if let Some(slot) = self.frame.names.remove(&name) {
                 self.frame.moved.retain(|p| p.slot != slot);
+                self.frame.origins.remove(&slot);
             }
             if let Some(slot) = previous {
                 self.frame.names.insert(name.clone(), slot);
@@ -223,6 +228,10 @@ impl P {
             t => Scalar::parse(self.types.get(t)?)?,
         };
         Some(Value::Typed(ty))
+    }
+
+    pub fn element_type(&self, ty: &str) -> Option<Value> {
+        self.known_type(ty.strip_prefix("Vec<")?.strip_suffix('>')?)
     }
 
     pub fn known_type(&self, name: &str) -> Option<Value> {
@@ -326,7 +335,13 @@ impl Value {
 }
 pub fn binary(op: &str, left: Option<Value>, right: Option<Value>) -> R<Option<Scalar>> {
     let a = left.and_then(Value::kind);
+    let right_literal = right.clone();
     let b = right.and_then(Value::kind);
+    if matches!(op, "+" | "-" | "*" | "/" | "%") {
+        if let (Some(t @ Scalar::Int(..)), Some(Value::Integer(n))) = (a, right_literal) {
+            t.check(Some(Value::Integer(n)))?;
+        }
+    }
     match op {
         "==" | "!=" => {
             if let (Some(a), Some(b)) = (a, b) {

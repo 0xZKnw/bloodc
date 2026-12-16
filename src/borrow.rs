@@ -66,8 +66,20 @@ impl P {
         }
         None
     }
+    pub fn borrowed_place(&self, v: &str) -> Option<Place> {
+        let mut place = self.place(v)?;
+        if let Some(origin) = self.frame.origins.get(&place.slot) {
+            let mut root = origin.clone();
+            root.path.append(&mut place.path);
+            return Some(root);
+        }
+        Some(place)
+    }
     pub fn reinitialize(&mut self, v: &str) {
         if let Some(place) = self.place(v) {
+            if place.path.is_empty() {
+                self.frame.origins.remove(&place.slot);
+            }
             self.frame
                 .moved
                 .retain(|p| p.slot != place.slot || !p.path.starts_with(&place.path));
