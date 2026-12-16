@@ -1,0 +1,14 @@
+fn main() -> u8 {
+ let raw = thermite.raw_args()
+ if raw.len() == 0 || thermite.has_str(raw,"--help") {thermite.say(thermite.USAGE);return 0}
+ let a = thermite.parse_args(raw)?
+ let v = jv.obj()
+ jv.Json.set(mut v,"command",jv.strs(a.command))
+ jv.Json.set(mut v,"only",jv.strs(a.only))
+ jv.Json.set(mut v,"stage",jv.s(a.stage ?? ""))
+ jv.Json.set(mut v,"dir",jv.s(a.dir ?? ""))
+ jv.Json.set(mut v,"force",jv.b(a.force))
+ jv.Json.set(mut v,"yes",jv.b(a.yes))
+ if a.json {thermite.print(v)} else {thermite.say(jv.Json.canonical(v))}
+ 0
+}

@@ -1,0 +1,9 @@
+fn main() -> u8 {
+ if !word("rust-tool2") || word("2bad") {return 1}
+ if !valid_version("v1.2.3+arm64") || valid_version("..") {return 2}
+ if !relative("bin/thorn") || relative("../bad") {return 3}
+ if !valid_hash("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") || valid_hash("00"){return 4}
+ let a = Action { name: "demo", platform: "linux", runsOn: "linux", outputs: ["out"], source: Source {}, vendor: "", script: "echo ok", argv: [], tools: [], env: [], files: [] }
+ check(a)?
+ 0u8
+}

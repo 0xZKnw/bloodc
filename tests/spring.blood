@@ -1,0 +1,16 @@
+fn main() -> u8 {
+ let samples = [0.0,0.0]
+ for bounce in [0.0,0.5,-0.5] {
+   if hexsfx.spring_step(mut samples,1.0,bounce,0.0,0.0,1.0,0.0)!=0 {return 1}
+   if samples[0]!=0.0 || samples[1]!=0.0 {return 2}
+   let result = hexsfx.spring_step(mut samples,1.0,bounce,0.0,0.0,1.0,0.25)
+   if result!=0 {return 3}
+   let x=samples[0]
+   let v=samples[1]
+   std.sys.Stdio.eprintln("$bounce $x $v")
+   if !(x>0.0 && x<1.0 && v>0.0){return 4}
+   if hexsfx.spring_step(mut samples,1.0,bounce,0.0,0.0,1.0,120.0)!=0 {return 5}
+   if samples[0]!=1.0 || samples[1]!=0.0 {return 6}
+ }
+ 0
+}

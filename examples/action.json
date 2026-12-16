@@ -1,0 +1,1 @@
+{"roots":[{"name":"src","kind":"empty"},{"name":"out","kind":"output"}],"argv":[{"root":"src","suffix":"bin/tool"},{"text":"--build"}],"cwd":{"root":"out"},"env":[{"name":"OUT","value":{"root":"out"}}]}

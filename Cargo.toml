@@ -1,0 +1,10 @@
+[package]
+name = "bloodc"
+version = "0.4.0"
+edition = "2021"
+
+[dependencies]
+serde_json="=1.0.140"
+
+[features]
+clang=[]

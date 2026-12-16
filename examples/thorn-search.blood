@@ -1,0 +1,7 @@
+fn main() -> u8 {
+    let registry = std.sys.Env.arg(0) ?? ""
+    if registry == "" {std.sys.Stdio.eprintln("usage: thorn-search REGISTRY [QUERY]"); return 2}
+    let hits = thorn.search(registry, std.sys.Env.arg(1) ?? "")?
+    show_search(hits)
+    0
+}

@@ -1,0 +1,9 @@
+fn main() -> u8 {
+    let file = std.sys.Env.arg(0) ?? ""
+    if file == "" { std.sys.Stdio.eprintln("usage: casket-plan ACTION.json [BASE]"); return 2 }
+    let action = std.json.decode<casket.Action>(std.sys.Fs.read_text(file)?)?
+    let plan = casket.prepare(action, std.sys.Env.arg(1) ?? "/tmp/casket-plan")?
+    let data = std.json.encode<casket.Plan>(plan)
+    std.sys.Stdio.write_out("$data\n")?
+    0
+}

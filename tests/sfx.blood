@@ -1,0 +1,14 @@
+fn main() -> u8 {
+ let buf: [f32; 256] = [0.0; 256]
+ if hexsfx.sfx_render(mut buf, 1000.0, 0, 1.0, 0.25) != 1 { return 1 }
+ let id = std.text.parse_u64(std.sys.Env.arg(0) ?? "0") ?? 0
+ if hexsfx.sfx_render(mut buf, 48000.0, id, 1.0, 0.25) != 0 {return 2}
+ let peak = 0.0
+ for x in buf {
+    if !(x >= -20.0 && x <= 20.0) {return 3}
+    if x.abs() > peak {peak = x.abs()}
+ }
+ std.sys.Stdio.eprintln("peak $id = $peak")
+ if peak <= 0.0 {return 4}
+ 0u8
+}

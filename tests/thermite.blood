@@ -1,0 +1,9 @@
+fn main() -> u8 {
+ if thermite.planmode_refused(thermite.NO_CLOCK) != .Some("the time (Date.now(), new Date() or console.time())") {return 1}
+ if thermite.planmode_refused(thermite.NO_RANDOM) != .Some("a random number (Math.random() or crypto)") {return 2}
+ if !thermite.planmode_refused("no clock").is_none(){return 3}
+ if thermite.rfind("ababa","aba") != .Some(2) {return 4}
+ if thermite.sha256_hex("abc") != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {return 5}
+ if thermite.unhex("0g").is_some() || thermite.unhex("0aFF").is_none() {return 6}
+ 0u8
+}
