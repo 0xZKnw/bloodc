@@ -1,6 +1,7 @@
 #[cfg(unix)]
 mod archive;
 mod arena;
+mod cli;
 #[cfg(unix)]
 mod codec;
 mod graph;
@@ -14,10 +15,14 @@ mod numeric;
 mod posix;
 #[cfg(unix)]
 mod process;
+mod scan;
 #[cfg(unix)]
 mod shared;
 #[cfg(unix)]
 mod tasks;
+mod xml;
+#[cfg(unix)]
+mod zip;
 use numeric::{bits, int, integer};
 #[cfg(unix)]
 mod unix;
@@ -45,6 +50,7 @@ enum Obj {
     Mailbox(std::sync::Arc<tasks::Mailbox>),
     #[cfg(unix)]
     Shared(std::sync::Arc<shared::Shared>),
+    Sha256(Box<Sha256>),
     Sha512(Box<sha2::Sha512>),
     F(f64),
     Int(i128),
@@ -59,6 +65,7 @@ enum Obj {
 #[derive(Default)]
 struct State {
     roots: arena::Roots,
+    scan: scan::Index,
     #[cfg(unix)]
     tasks: tasks::Tasks,
     #[cfg(unix)]
@@ -95,7 +102,14 @@ fn new(o: Obj) -> V {
     })
 }
 fn access<T>(v: V, f: impl FnOnce(&mut Obj) -> T) -> T {
-    with(|s| f(&mut s.objs[(v - H) as usize]))
+    with(|s| {
+        let slot = (v - H) as usize;
+        s.scan.invalidate(slot);
+        f(&mut s.objs[slot])
+    })
+}
+fn inspect<T>(v: V, f: impl FnOnce(&Obj) -> T) -> T {
+    with(|s| f(&s.objs[(v - H) as usize]))
 }
 fn string(s: impl Into<String>) -> V {
     new(Obj::S(s.into()))
@@ -147,7 +161,7 @@ fn get(a: V, k: &str) -> V {
     if a < H || a == NONE {
         return NONE;
     }
-    access(a, |o| {
+    inspect(a, |o| {
         if let Obj::M(m) = o {
             *m.get(k).unwrap_or(&NONE)
         } else {
@@ -175,6 +189,7 @@ fn equal(a: V, b: V) -> bool {
             }
             match (&st.objs[(a - H) as usize], &st.objs[(b - H) as usize]) {
                 (Obj::S(x), Obj::S(y)) if x == y => (),
+                (Obj::B(x), Obj::S(y)) | (Obj::S(y), Obj::B(x)) if x == y.as_bytes() => (),
                 (Obj::B(x), Obj::B(y)) if x == y => (),
                 (Obj::Int(x), Obj::Int(y)) if x == y => (),
                 (Obj::NestedNone(x), Obj::NestedNone(y)) if x == y => (),
@@ -272,7 +287,7 @@ fn json_escape_offsets_and_backings() {
 }
 
 fn len(a: V) -> V {
-    access(a, |o| match o {
+    inspect(a, |o| match o {
         Obj::S(s) => s.len(),
         Obj::B(b) => b.len(),
         Obj::L(l) => l.len(),
@@ -286,7 +301,8 @@ fn push(a: V, b: V) {
     } else {
         String::new()
     };
-    access(a, |o| match o {
+    // Appending leaves every indexed prefix unchanged.
+    with(|st| match &mut st.objs[(a - H) as usize] {
         Obj::S(v) => v.push_str(&s),
         Obj::B(v) => v.push(b as u8),
         Obj::L(v) => v.push(b),
@@ -294,7 +310,7 @@ fn push(a: V, b: V) {
     })
 }
 fn matches_type_string(a: V) -> bool {
-    access(a, |o| matches!(o, Obj::S(_)))
+    inspect(a, |o| matches!(o, Obj::S(_)))
 }
 fn norm(p: &str) -> String {
     let mut path = PathBuf::new();
@@ -336,13 +352,20 @@ fn raise(e: V) -> V {
     NONE
 }
 fn malformed() -> V {
-    raise(set(obj(), "@tag", string("std.Malformed")))
+    malformed_at(0)
+}
+fn malformed_at(at: usize) -> V {
+    raise(set(
+        set(obj(), "@tag", string("std.Malformed")),
+        "at",
+        at as V,
+    ))
 }
 // Keep common operators out of the platform and library dispatch paths.
 fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
     let yes = |x: bool| x as V;
     Ok(match op {
-        "index" | "byte" => access(a, |o| match o {
+        "index" | "byte" => inspect(a, |o| match o {
             Obj::L(l) => l[b as usize],
             Obj::B(v) => v[b as usize] as V,
             Obj::S(s) => s.as_bytes()[b as usize] as V,
@@ -370,12 +393,27 @@ fn call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                 len(a)
             }
         }
+        "chars" => list(text(a).chars().map(|ch| ch as V).collect()),
         "is_none" => yes(a == NONE),
         "is_some" => yes(a != NONE),
         "len" => len(a),
         "push" => {
             push(a, b);
             a
+        }
+        "signed" => int(a as i64 as i128),
+        "std.enc.HEX_VALUES" => new(Obj::B(
+            (0..=255u8)
+                .map(|x| (x as char).to_digit(16).unwrap_or(255) as u8)
+                .collect(),
+        )),
+        "std.bytes.load_u64_be" => {
+            let data = bytes(a);
+            let slice = data
+                .get(b as usize..)
+                .and_then(|s| s.first_chunk::<8>())
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            int(u64::from_be_bytes(*slice) as i128)
         }
         "uint" => int(a as i128),
         "raw" => bits(a),
@@ -692,6 +730,55 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             Some(n) => new(Obj::NestedNone(n - 1)),
             None => a,
         },
+        "cli.parse_as" => cli::parse(b, c)?,
+        #[cfg(unix)]
+        op if op.starts_with("zip.") => zip::invoke(op, a, b, c),
+        "xml.Scanner.with_options" | "xml.decode" | "xml.next" | "xml.push" | "xml.finish" => {
+            xml::invoke(op, a, b)
+        }
+        "std.json.skip_ws" => access(a, |o| {
+            let mut i = b as usize;
+            while match o {
+                Obj::L(v) => v.get(i).copied(),
+                Obj::S(s) => s.as_bytes().get(i).copied().map(V::from),
+                Obj::B(v) => v.get(i).copied().map(V::from),
+                _ => None,
+            }
+            .is_some_and(|x| matches!(x, 9 | 10 | 13 | 32))
+            {
+                i += 1;
+            }
+            i as V
+        }),
+        "std.json.get_str" => {
+            fn parse(src: &[u8], start: usize) -> Option<(String, usize)> {
+                let input = src.get(start..)?;
+                if input.first() != Some(&b'"') {
+                    return None;
+                }
+                let mut parser = serde_json::Deserializer::from_slice(input).into_iter::<String>();
+                let value = parser.next()?.ok()?;
+                Some((value, start + parser.byte_offset()))
+            }
+            let result = access(a, |o| match o {
+                Obj::S(s) => parse(s.as_bytes(), b as usize),
+                Obj::B(v) => parse(v, b as usize),
+                Obj::L(v) => parse(&v.iter().map(|n| *n as u8).collect::<Vec<_>>(), b as usize),
+                _ => None,
+            });
+            let pair = obj();
+            let (value, end) = result.map_or_else(
+                || (malformed_at(b as usize), b),
+                |(v, e)| (string(v), e as V),
+            );
+            set(pair, "value", value);
+            set(pair, "end", end)
+        }
+        "std.text.push_hex_u64" => {
+            let hex = format!("{:0width$x}", bits(b), width = c.min(16) as usize);
+            push(a, string(hex));
+            0
+        }
         "std.json.skip_value" => {
             let src = t();
             let input = src.get(b as usize..).ok_or(io::ErrorKind::InvalidInput)?;
@@ -739,7 +826,7 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "round" | "std.f64.round" => new(Obj::F(number(a).round())),
         "fract" => new(Obj::F(number(a).fract())),
         "std.f64.atan" | "atan" => new(Obj::F(number(a).atan())),
-        "to_bits64" => int(number(a).to_bits() as i128),
+        "std.f64.to_bits" | "to_bits64" => int(number(a).to_bits() as i128),
         "std.u64.saturating_sub" => int(bits(a).saturating_sub(bits(b)) as i128),
         "std.u64.wrapping_add" => int(bits(a).wrapping_add(bits(b)) as i128),
         "wrapping_add" | "wrapping_mul" | "wrapping_sub" => {
@@ -783,6 +870,14 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             })
             .unwrap_or_else(malformed)
         }
+        "lookup_required" => {
+            let item = call("lookup", a, b, c)?;
+            if item == NONE {
+                raise(set(obj(), "@tag", string("std.NotFound")))
+            } else {
+                item
+            }
+        }
         "lookup" => {
             if a == NONE || a < H {
                 NONE
@@ -806,9 +901,12 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                 get(a, &u())
             }
         }
+        "is_number" => yes(a >= H && a != NONE && access(a, |o| matches!(o, Obj::F(_)))),
+        "json_number" => set(obj(), "text", string(t())),
+        "char_count" => t().chars().count() as V,
         "is_bool" => yes(a == 0 || a == 1),
         "is_object" => yes(a >= H && a != NONE && access(a, |o| matches!(o, Obj::M(_)))),
-        "object_keys" | "object_values" => {
+        "integer_keys" | "object_keys" | "object_values" => {
             if a < H || a == NONE {
                 NONE
             } else {
@@ -819,7 +917,18 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                         Map::new()
                     }
                 });
-                if op == "object_keys" {
+                if op == "integer_keys" {
+                    list(
+                        pairs
+                            .into_keys()
+                            .map(|k| {
+                                k.parse::<u64>()
+                                    .map(|n| int(n as i128))
+                                    .map_err(|_| io::ErrorKind::InvalidData)
+                            })
+                            .collect::<Result<_, _>>()?,
+                    )
+                } else if op == "object_keys" {
                     list(pairs.into_keys().map(string).collect())
                 } else {
                     list(pairs.into_values().collect())
@@ -857,7 +966,9 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.json.object" => obj(),
         "finish" if a >= H && a != NONE => {
             let hash = access(a, |o| {
-                if let Obj::Sha512(h) = o {
+                if let Obj::Sha256(h) = o {
+                    Some(h.finalize_reset().to_vec())
+                } else if let Obj::Sha512(h) = o {
                     Some(h.finalize_reset().to_vec())
                 } else {
                     None
@@ -1143,6 +1254,7 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
                 .map(|i| (start + i) as V)
                 .ok_or(io::ErrorKind::NotFound)?
         }
+        "slice_mut" | "slice_u8_mut" if b == c && c <= len(a) => new(Obj::B(vec![])),
         "slice_u8_mut" if b == 0 && c == len(a) => a,
         "slice_u8_mut" => return Err(io::ErrorKind::Unsupported.into()),
         "reserve" => {
@@ -1373,6 +1485,13 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.bytes.eq" => yes(bytes(a) == bytes(b)),
         "std.text.strip_prefix" => t().strip_prefix(&u()).map(string).unwrap_or(NONE),
         "std.text.strip_suffix" => t().strip_suffix(&u()).map(string).unwrap_or(NONE),
+        "std.utf16.utf16_to_utf8_lossy" => string(access(a, |o| {
+            if let Obj::L(v) = o {
+                String::from_utf16_lossy(&v.iter().map(|x| *x as u16).collect::<Vec<_>>())
+            } else {
+                String::new()
+            }
+        })),
         "std.utf16.utf8_to_utf16" => list(t().encode_utf16().map(V::from).collect()),
         "std.text.to_bytes" => new(Obj::B(bytes(a))),
         "std.text.decimal_len" => t().len() as V,
@@ -1381,11 +1500,15 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.text.is_ascii_digit" => yes((a as u8).is_ascii_digit()),
         "std.text.is_ascii_alnum" => yes((a as u8).is_ascii_alphanumeric()),
         "std.crypto.sha256" => new(Obj::B(Sha256::digest(bytes(a)).to_vec())),
+        "std.crypto.Sha256.new" => new(Obj::Sha256(Box::default())),
         "std.crypto.Sha512.new" => new(Obj::Sha512(Box::default())),
         "update" => {
             let value = bytes(b);
             access(a, |o| {
-                if let Obj::Sha512(h) = o {
+                if let Obj::Sha256(h) = o {
+                    h.update(&value);
+                    Ok(())
+                } else if let Obj::Sha512(h) = o {
                     h.update(&value);
                     Ok(())
                 } else {
@@ -1457,7 +1580,19 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.sys.Process.self_path" => string(env::current_exe()?.to_string_lossy()),
         "std.os.macos" => yes(cfg!(target_os = "macos")),
         "std.ffi.CNfds.from_u64" => a,
-        "message" => string(io::Error::from_raw_os_error(get(a, "code") as i32).to_string()),
+        "message" => match t().as_str() {
+            "NotFound" => string("No such file or directory"),
+            "Denied" => string("Permission denied"),
+            "Exists" => string("File exists"),
+            "NotDir" => string("Not a directory"),
+            "IsDir" => string("Is a directory"),
+            "NotEmpty" => string("Directory not empty"),
+            "Invalid" => string("Invalid argument"),
+            "BrokenPipe" => string("Broken pipe"),
+            "TimedOut" => string("Connection timed out"),
+            "UnexpectedEof" => string("unexpected end of file"),
+            _ => string(io::Error::from_raw_os_error(get(a, "code") as i32).to_string()),
+        },
         "std.os.linux" => yes(cfg!(target_os = "linux")),
         "std.Vec.new" | "Vec.new" => list(vec![]),
         "Vec.with_capacity" => list(Vec::with_capacity(a.min(16384) as usize)),
@@ -1491,6 +1626,14 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         }
         "std.sys.Env.var" => env::var(t()).map(string).unwrap_or(NONE),
         "std.sys.home_dir" => env::var("HOME").map(string).unwrap_or(NONE),
+        "std.path.OsPath.from_str" => a,
+        "std.os.current_pid" => std::process::id() as V,
+        "std.os.host_arch" => match std::env::consts::ARCH {
+            "aarch64" => string("Aarch64"),
+            "x86_64" => string("X86_64"),
+            _ => NONE,
+        },
+        "std.path.trim_slashes" => t().trim_end_matches('/').len() as V,
         "std.path.host_flavor" => 0,
         "std.path.is_sep_in" => (b == 47) as V,
         "std.path.parent_in" | "std.path.file_name_in" => {
@@ -1574,6 +1717,15 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         #[cfg(unix)]
         "tar.Reader.with_options" if t() == "raw" => archive::reader(),
         #[cfg(unix)]
+        op if op.starts_with("tar.") => archive::block(op, a, b, c).unwrap_or_else(malformed),
+        "ok" => {
+            if text(get(a, "@tag")) == "Ok" {
+                get(a, "0")
+            } else {
+                NONE
+            }
+        }
+        #[cfg(unix)]
         "tar_next" | "tar_push" | "tar_skip_data" | "tar_offset" => {
             archive::invoke(op.strip_prefix("tar_").unwrap(), a, b).unwrap_or(NONE)
         }
@@ -1621,6 +1773,9 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         }
         #[cfg(unix)]
         "std.os.EAGAIN" => libc::EAGAIN as V,
+        #[cfg(unix)]
+        #[cfg(unix)]
+        "std.os.ECHILD" => libc::ECHILD as V,
         #[cfg(unix)]
         "std.os.EIO" => libc::EIO as V,
         #[cfg(unix)]
@@ -1844,6 +1999,18 @@ fn library_call(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         "std.sys.Process.run" | "std.sys.Process.run_status" => {
             process::run(a, op.ends_with(".run"))?
         }
+        #[cfg(unix)]
+        "std.sys.Fs.open_mode_os" if u() == "CreateNew" => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode((c & 0o7777) as u32)
+                .open(t())?;
+            let id = obj();
+            with(|s| s.files.insert(id, file));
+            id
+        }
         "std.sys.Fs.open" => {
             let file = if u() == "Read" {
                 fs::File::open(t())?
@@ -1930,6 +2097,9 @@ pub unsafe extern "C" fn rt(p: *const i8, a: V, b: V, c: V) -> V {
     // Static field names live in the IR. Dynamic map keys still use get/set.
     if let Some(key) = op.strip_prefix("get.") {
         return field(a, key);
+    }
+    if let Some(field) = op.strip_prefix("absent.") {
+        return scan::absent(a, field, b, c);
     }
     if let Some(key) = op.strip_prefix("set.") {
         return set(a, key, c);

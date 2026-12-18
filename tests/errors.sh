@@ -161,3 +161,7 @@ reject 'fn leak(a:str,b:str)->Option<view str> from{a}{.Some(b)} fn main()->u8{l
 reject 'fn f(x:str)->view str from{x}{x} fn main()->u8{let x="x" let write=ref ||->u8{x="z";0} let y=f(x) write()}' 'while borrowed'
 reject 'fn f(x:str)->view str from{x}{x} fn main()->u8{let x="x" let y=f(x) let write=ref ||->u8{y="z";0} write()}' 'cannot modify view'
 reject 'fn main()->u8{let a="a" let b="b" let v:view str=a v=b b="no" 0}' 'while borrowed'
+reject 'struct Args { timeout: u64 }
+fn main() -> u8 { let a = cli.parse_as<Args>("app", []) 0u8 }' 'unsupported CLI field timeout'
+reject 'struct Args { @cli.Command(short: "x") one: bool, @cli.Command(short: "x") two: bool }
+fn main() -> u8 { let a = cli.parse_as<Args>("app", []) 0u8 }' 'duplicate CLI flag'

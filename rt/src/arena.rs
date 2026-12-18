@@ -74,6 +74,7 @@ pub extern "C" fn bc_collect() {
 }
 
 fn collect(s: &mut State) {
+    s.scan = scan::Index::default();
     let mut live = vec![false; s.objs.len()];
     let mut todo = s.roots.slots.clone();
     todo.push(s.error);

@@ -31,8 +31,8 @@ impl Place {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Alias {
     path: Vec<Option<String>>,
-    source: Place,
-    loan: bool,
+    pub(super) source: Place,
+    pub(super) loan: bool,
     derived: bool,
     shared_capture: bool,
 }

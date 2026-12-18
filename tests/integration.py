@@ -46,7 +46,9 @@ for pattern in ("floats print as serde_json", "canonical order is recursive",
                 "an armed switch fires", "a handle goes where",
                 "a question about null or truthiness", "S3 CAS retries",
                 "a pending number has text", "member views and dig",
-                "token numbers are matched"):
+                "token numbers are matched", "driver zip", "S3 listing keeps",
+                "backend URL survives", "native backend: reject", "an archive unpacks",
+                "pax and gnu long names", "the text of a name and of an io error"):
     build(base/"thermite","--test",pattern)
     execute(program)
     print("PASS upstream:",pattern,flush=True)
@@ -79,6 +81,8 @@ with tempfile.TemporaryDirectory() as d:
     for flag in [[],['--json']]:
         v=json.loads(execute(tool,'plan','--dir','a"b','--stage','dev','--only','x','--only','y','--yes',*flag))
         assert v=={'command':['plan'],'dir':'a"b','stage':'dev','only':['x','y'],'yes':True,'force':False},v
+    parsed=json.loads(execute(tool,'plan','--stage=old','--stage','prod','-y','--','--only'))
+    assert parsed['command']==['plan','--only'] and parsed['stage']=='prod' and parsed['yes']
     assert 'unknown flag' in execute(tool,'--bad',fail=True)
     assert 'needs a value' in execute(tool,'--stage',fail=True)
 print("PASS native example programs",flush=True)

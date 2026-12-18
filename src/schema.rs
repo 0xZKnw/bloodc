@@ -32,6 +32,19 @@ impl P {
             .or_else(|| self.aliases.get(ty))
             .map(String::as_str)
             .unwrap_or(ty);
+        if let Some(variants) = self
+            .variants
+            .get(key)
+            .filter(|_| !self.records.contains_key(key))
+        {
+            if variants
+                .iter()
+                .any(|v| self.payloads.contains(&format!("{key}.{v}")))
+            {
+                return Err(format!("unsupported JSON enum {key} with payload"));
+            }
+            return Ok(json!({"@enum":variants}));
+        }
         let scope = ty.rsplit_once('.').map_or(scope, |(ns, _)| ns);
         let mut fields = serde_json::Map::new();
         let mut q = P {
@@ -76,8 +89,12 @@ impl P {
             if q.eat("=") {
                 let mut literal = q.take()?;
                 if literal == "." {
-                    q.need("None")?;
-                    literal = "null".into();
+                    if field["type"].get("@enum").is_some() {
+                        literal = json!(q.take()?).to_string();
+                    } else {
+                        q.need("None")?;
+                        literal = "null".into();
+                    }
                 }
                 if literal == "[" {
                     q.need("]")?;
@@ -87,6 +104,84 @@ impl P {
                     .map_err(|_| format!("unsupported default {literal}"))?
             }
             fields.insert(k, field);
+            q.eat(",");
+        }
+        Ok(Value::Object(fields))
+    }
+}
+
+impl P {
+    pub fn cli_schema(&self, ty: &str) -> R<Value> {
+        let local = format!("{}.{ty}", self.scope);
+        let key = self
+            .aliases
+            .get(&local)
+            .or_else(|| self.aliases.get(ty))
+            .map_or(ty, String::as_str);
+        let mut q = P {
+            t: self
+                .records
+                .get(key)
+                .ok_or_else(|| format!("no CLI record {ty}"))?
+                .clone(),
+            i: 2,
+            ..Default::default()
+        };
+        let mut fields = serde_json::Map::new();
+        let mut flags = BTreeSet::new();
+        q.need("{")?;
+        while !q.eat("}") {
+            let mut field = json!({});
+            if q.eat("@") {
+                for token in ["cli", ".", "Command", "("] {
+                    q.need(token)?;
+                }
+                while !q.eat(")") {
+                    let attr = q.take()?;
+                    q.need(":")?;
+                    let val = q.take()?;
+                    match attr.as_str() {
+                        "positional" | "last_wins" if matches!(val.as_str(), "true" | "false") => {
+                            field[&attr] = json!(val == "true")
+                        }
+                        "short"
+                            if val.starts_with('"')
+                                && val.ends_with('"')
+                                && val.len() == 3
+                                && val.as_bytes()[1].is_ascii_alphabetic() =>
+                        {
+                            field["short"] = json!(format!("-{}", &val[1..2]))
+                        }
+                        _ => return Err(format!("invalid cli.Command attribute {attr}")),
+                    }
+                    q.eat(",");
+                }
+            }
+            let name = q.take()?;
+            q.need(":")?;
+            let start = q.i;
+            q.ty()?;
+            let kind: String = q.t[start..q.i].iter().map(|t| t.0.as_str()).collect();
+            if !matches!(kind.as_str(), "bool" | "Option<str>" | "Vec<str>")
+                || field["positional"] == true && kind != "Vec<str>"
+            {
+                return Err(format!("unsupported CLI field {name}: {kind}"));
+            }
+            let flag = if field["positional"] == true {
+                String::new()
+            } else {
+                format!("--{}", name.replace('_', "-"))
+            };
+            if !flags.insert(flag.clone())
+                || field["short"]
+                    .as_str()
+                    .is_some_and(|s| !flags.insert(s.to_owned()))
+            {
+                return Err(format!("duplicate CLI flag for {name}"));
+            }
+            field["flag"] = json!(flag);
+            field["type"] = json!(kind);
+            fields.insert(name, field);
             q.eat(",");
         }
         Ok(Value::Object(fields))

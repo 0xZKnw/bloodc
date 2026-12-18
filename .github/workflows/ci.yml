@@ -12,7 +12,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: 1.98.1
       CARGO_FLAGS: --features=clang
@@ -23,13 +23,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: anomalyco/casket
-          ref: 2dc1267975c26dcd78a2da62bdadfa6eb940063d
+          ref: aac4200949496e3ae3112e4cdd27910e9018d848
           path: target/upstream-casket
           persist-credentials: false
       - uses: actions/checkout@v6
         with:
           repository: anomalyco/thermite
-          ref: cdf23f6282a770307c2e441a2bddd00e19e9dbf6
+          ref: ebdfb7bec21680ffb237337c4534891080a8c555
           path: target/upstream-thermite
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
@@ -58,7 +58,7 @@ jobs:
       - name: Check Thermite and PsychoScript
         run: |
           make thermite-test
-          python3 tests/upstream.py --allow-missing-rust --filter '^"' bpack thermite
+          python3 tests/upstream.py --allow-missing-rust --filter '^"' bpack thermite psychoscript
       - name: Run Casket suites on macOS
         if: runner.os == 'macOS'
         run: |
@@ -83,9 +83,7 @@ jobs:
           brew install cmake openssl@3 xz zstd
       - name: Check Thorn CLI and embedded consumer
         run: make thorn-test
-      - name: Verify the registry toolchains with a fresh home
-        run: |
-          workspace=$(mktemp -d)
-          mkdir -p "$workspace/tmp"
-          env -i HOME="$workspace" THORN_HOME="$workspace/store" TMPDIR="$workspace/tmp" \
-            PATH=/usr/bin:/bin:/usr/sbin:/sbin bash target/thorn-build/thorn/tests/macos-tools.sh
+      - name: Build a Go module and rebuild offline with the embedded registry
+        run: bash target/thorn-build-916dd0c/thorn/tests/go.sh
+      - name: Verify the Darwin toolchain fixture with a fresh home
+        run: bash tests/thorn.sh --tools

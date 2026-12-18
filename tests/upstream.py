@@ -20,14 +20,17 @@ PROGRAM = Path("target/program").resolve()
 MANIFEST = json.loads(Path("tests/corpus.json").read_text())
 
 
-def cases(root):
+def cases(root, seeded=None):
     for source in sorted(root.rglob("*.blood")):
         text = source.read_text()
         if re.search(r"^(?:pub )?fn main\(", text, re.M):
             yield "--entry", source.relative_to(root).as_posix()
         for symbol in re.findall(r'@export\("([^"]+)"\)', text):
             yield "--shared", symbol
-        for title in re.findall(r'^\s*test\s+("(?:[^"\\]|\\.)*")\s*\{', text, re.M):
+        tests = r'^\s*test\s+("(?:[^"\\]|\\.)*")\s*(\(seed:\s*u64\))?\s*\{'
+        for title, parameter in re.findall(tests, text, re.M):
+            if parameter and seeded is not None:
+                seeded.add(title)
             yield "--test", title
 
 
@@ -44,21 +47,26 @@ def run(cmd, timeout=180, **kwargs):
 
 
 @functools.cache
-def host_object(fixtures):
+def host_object(fixtures, standalone=False):
     source = fixtures / "blood/pkg/psychoscript/c/host_trampoline.c"
     expected = "179356ea44f28cf9058935fdc9a18fd9ee3b8c2027fd2cd9a63b4172d180f670"
+    if standalone:
+        (rel, expected), = MANIFEST["psychoscript"]["native"].items()
+        source = fixtures / rel
     if hashlib.sha256(source.read_bytes()).hexdigest() != expected:
         raise ValueError(f"unexpected PsychoScript host source at {source}")
-    out = PROGRAM.parent / "host_trampoline.o"
+    out = PROGRAM.parent / ("ps_host.o" if standalone else "host_trampoline.o")
     subprocess.run(["cc", "-std=c11", "-O2", "-fPIC", "-c", source, "-o", out], check=True)
     return out
 
 
-def exercise(project, root, mode, selector, fixtures, rust):
+def exercise(project, root, mode, selector, fixtures, rust, seeded=False):
     cmd = [COMPILER, root, mode, selector]
     if project == "thorn" and mode == "--entry":
         cmd = ["bash", "tests/thorn.sh", selector]
-    if mode == "--entry" and "psychoscript/" in selector:
+    if project == "psychoscript" and mode != "--shared":
+        cmd.extend(["--native", host_object(root, True)])
+    elif mode == "--entry" and "psychoscript/" in selector:
         cmd.extend(["--native", host_object(fixtures)])
     if mode == "--shared":
         cmd.append("--check")
@@ -74,9 +82,18 @@ def exercise(project, root, mode, selector, fixtures, rust):
             if rust:
                 env["THERMITE_TEST_RUST"] = str(rust.resolve())
         cwd = fixtures / "blood" if project == "thermite" else tmp
-        status, why = run([PROGRAM], cwd=cwd, env=env)
+        # The full RegExp stress case repeatedly converts offsets in long strings.
+        timeout = 900 if project == "psychoscript" and selector.startswith('"sync_dev #404:') else 180
+        status, why = run([PROGRAM], cwd=cwd, env=env, timeout=timeout)
         if status != "ok":
             return "runtime", why or status
+        if seeded:
+            for seed in (1, 2, 3, 42, 100, 65535, 2**64 - 1):
+                status, why = run([PROGRAM, str(seed)], cwd=cwd, env=env)
+                if status != "ok":
+                    return "runtime", f"seed {seed} failed {why or status}"
+            if run([PROGRAM, "invalid"], cwd=cwd, env=env)[0] != "2":
+                return "runtime", "accepted invalid seed"
         if not rust and selector.startswith('"store round trips a Rust apply'):
             return "skipped", "requires --rust-thermite"
         return "ok", ""
@@ -109,16 +126,18 @@ def main():
         for name in projects:
             root = args.corpus / name
             if name == "thorn":
-                print("Thorn native workspace at 9520c15 with public regex from Thermite")
+                print(f"Thorn native workspace at {MANIFEST[name]['commit'][:7]} with public regex from Thermite")
 
             if not root.is_dir():
                 parser.error(f"missing sources in {root}")
             counts = collections.Counter()
-            for mode, selector in sorted(cases(root)):
+            seeded = set()
+            for mode, selector in sorted(cases(root, seeded)):
                 if not re.search(args.filter, selector):
                     continue
                 checks += 1
-                status, why = exercise(name, root, mode, selector, args.fixtures, args.rust_thermite)
+                status, why = exercise(name, root, mode, selector, args.fixtures,
+                                       args.rust_thermite, selector in seeded)
                 counts[mode, status] += 1
                 failed += status != "ok" and not (args.allow_missing_rust and status == "skipped")
                 print(json.dumps(dict(project=name, mode=mode, selector=selector,

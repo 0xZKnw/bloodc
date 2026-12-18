@@ -1,7 +1,7 @@
-fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { thermite.Usage } {
- let raw = thermite.raw_args()
- if raw.len() == 0 || thermite.has_str(raw,"--help") {thermite.say(thermite.USAGE);return 0}
- let a = thermite.parse_args(raw)?
+fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { tmcli.Usage } {
+ let raw = std.os.args()
+ if raw.len() == 0 || thermite.has_str(raw,"--help") {tmcli.say(tmcli.USAGE);return 0}
+ let a = tmcli.parse_args(raw)?
  let v = jv.obj()
  jv.Json.set(mut v,"command",jv.strs(a.command))
  jv.Json.set(mut v,"only",jv.strs(a.only))
@@ -9,6 +9,6 @@ fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { thermite.Usage } {
  jv.Json.set(mut v,"dir",jv.s(a.dir ?? ""))
  jv.Json.set(mut v,"force",jv.b(a.force))
  jv.Json.set(mut v,"yes",jv.b(a.yes))
- if a.json {thermite.print(v)} else {thermite.say(jv.Json.canonical(v))}
+ if a.json {tmcli.print(v)} else {tmcli.say(jv.Json.canonical(v))}
  0
 }

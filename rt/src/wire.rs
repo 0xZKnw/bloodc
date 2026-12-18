@@ -4,6 +4,13 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 fn decode(x: &Value, ty: &Value) -> io::Result<V> {
+    if let Some(tags) = ty.get("@enum").and_then(Value::as_array) {
+        return x
+            .as_str()
+            .filter(|_| tags.contains(x))
+            .map(string)
+            .ok_or_else(|| invalid("invalid enum value"));
+    }
     if let Some(inner) = ty.get("@option") {
         return if x.is_null() {
             Ok(NONE)
@@ -53,6 +60,14 @@ fn decode(x: &Value, ty: &Value) -> io::Result<V> {
     Ok(out)
 }
 fn encode(x: V, ty: &Value) -> io::Result<Value> {
+    if let Some(tags) = ty.get("@enum").and_then(Value::as_array) {
+        let value = Value::String(text(x).rsplit('.').next().unwrap_or_default().into());
+        return if tags.contains(&value) {
+            Ok(value)
+        } else {
+            Err(invalid("invalid enum value"))
+        };
+    }
     if let Some(inner) = ty.get("@option") {
         return if x == NONE {
             Ok(Value::Null)

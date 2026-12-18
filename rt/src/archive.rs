@@ -15,7 +15,7 @@ fn padded(size: u64) -> Option<u64> {
     size.checked_add(511).map(|n| n & !511).filter(|n| *n < H)
 }
 
-fn header(data: &[u8]) -> Option<V> {
+fn checked_header(data: &[u8]) -> Option<&tar::Header> {
     if data.len() != 512 {
         return None;
     }
@@ -34,6 +34,10 @@ fn header(data: &[u8]) -> Option<V> {
     if h.cksum().ok()? != sum {
         return None;
     }
+    Some(h)
+}
+fn header(data: &[u8]) -> Option<V> {
+    let h = checked_header(data)?;
     let kind = match h.entry_type() {
         tar::EntryType::XHeader => "Pax",
         tar::EntryType::Regular => "Regular",
@@ -252,4 +256,148 @@ pub fn gzip(op: &str, a: V, b: V, c: V) -> io::Result<V> {
         }
         _ => Err(io::ErrorKind::InvalidInput.into()),
     }
+}
+
+fn pax(data: &[u8], start: usize) -> Option<V> {
+    let tail = data.get(start..)?;
+    let space = tail.iter().position(|&b| b == b' ')?;
+    let size = std::str::from_utf8(&tail[..space])
+        .ok()?
+        .parse::<usize>()
+        .ok()?;
+    let record = tail.get(..size)?.strip_suffix(b"\n")?;
+    let key = space + 1;
+    let eq = key + record.get(key..)?.iter().position(|&b| b == b'=')?;
+    if eq == key {
+        return None;
+    }
+    let v = obj();
+    for (name, offset) in [
+        ("key_start", key),
+        ("key_end", eq),
+        ("val_start", eq + 1),
+        ("val_end", size - 1),
+        ("next", size),
+    ] {
+        set(v, name, (start + offset) as V);
+    }
+    Some(v)
+}
+
+fn write_header(args: V) -> Option<V> {
+    let [h, layout, kind, out] = process::array(args).ok()?.try_into().ok()?;
+    if text(layout) != "Ustar" {
+        return None;
+    }
+    let mut header = tar::Header::new_ustar();
+    let raw = header.as_ustar_mut()?;
+    let path = text(get(h, "path"));
+    let name = path.as_bytes();
+    let name = if name.len() > raw.name.len() {
+        let sep = name
+            .iter()
+            .enumerate()
+            .rfind(|(i, b)| {
+                **b == b'/' && *i <= raw.prefix.len() && name.len() - i - 1 <= raw.name.len()
+            })?
+            .0;
+        raw.prefix[..sep].copy_from_slice(&name[..sep]);
+        &name[sep + 1..]
+    } else {
+        name
+    };
+    raw.name[..name.len()].copy_from_slice(name);
+    raw.typeflag = [kind as u8];
+    header.set_mode(0o644);
+    header.set_size(get(h, "size"));
+    header.set_cksum();
+    codec::append(out, header.as_bytes()).ok()?;
+    Some(0)
+}
+
+pub fn block(op: &str, a: V, b: V, c: V) -> Option<V> {
+    match op {
+        "tar.Options.standard" => Some(string("standard")),
+        "tar.Header.file" => Some(set(set(obj(), "path", a), "size", b)),
+        "tar.write_header_into" => write_header(a),
+        "tar.pad_size" => Some(bits(a).wrapping_neg() & 511),
+        "tar.push_zero_bytes" => {
+            let n = usize::try_from(bits(b)).ok()?;
+            access(a, |out| {
+                let Obj::B(v) = out else { return None };
+                let len = v.len().checked_add(n)?;
+                v.try_reserve(n).ok()?;
+                v.resize(len, 0);
+                Some(0)
+            })
+        }
+        "tar.push_pax_record" => {
+            let value = format!(" {}={}\n", text(b), text(c));
+            let mut size = value.len() + 1;
+            while size != value.len() + size.to_string().len() {
+                size = value.len() + size.to_string().len();
+            }
+            codec::append(a, format!("{size}{value}").as_bytes()).ok()?;
+            Some(0)
+        }
+        "tar.pax_record_at" => pax(&bytes(a), c as usize),
+        "tar.is_zero_block" => {
+            let data = bytes(a);
+            Some((data.len() == 512 && data.iter().all(|&b| b == 0)) as V)
+        }
+        "tar.decode_raw_header" => {
+            let data = bytes(a);
+            let block = checked_header(&data)?;
+            let h = set(obj(), "size", block.size().ok()?);
+            if get(h, "size") >= H {
+                return None;
+            }
+            set(h, "kind_flag", data[156] as V);
+            Some(set(
+                h,
+                "layout",
+                string(if block.as_ustar().is_some() {
+                    "Ustar"
+                } else {
+                    "Other"
+                }),
+            ))
+        }
+        "tar.normalize_path" => {
+            let path = text(a);
+            if path.starts_with('/') || path.contains('\0') || path.split('/').any(|p| p == "..") {
+                return None;
+            }
+            let clean = path
+                .split('/')
+                .filter(|p| !matches!(*p, "" | "."))
+                .collect::<Vec<_>>()
+                .join("/");
+            (!clean.is_empty()).then(|| string(clean))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn pax_offsets_and_rejected_lengths() {
+    let record = pax(b"xx8 k=abc\n", 2).unwrap();
+    assert_eq!(get(record, "key_start"), 4);
+    assert_eq!(get(record, "val_end"), 9);
+    assert_eq!(get(record, "next"), 10);
+    for bad in [
+        "0 k=abc\n",
+        "9 k=abc\n",
+        "8 k=abcX",
+        "7 =abc\n",
+        "8 k:abc\n",
+    ] {
+        assert!(pax(bad.as_bytes(), 0).is_none());
+    }
+    let data = new(Obj::B(vec![1]));
+    assert_eq!(
+        block("tar.push_zero_bytes", data, int(u64::MAX as i128), 0),
+        None
+    );
+    assert_eq!(bytes(data), [1]);
 }

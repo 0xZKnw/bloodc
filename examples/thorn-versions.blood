@@ -1,4 +1,4 @@
-fn main() -> u8 needs { thorn.Machine, thorn_cli.Console } fails { thorn.Problem, std.sys.IoError } {
+fn main() -> u8 needs { thorn.Machine } fails { thorn.Problem, std.sys.IoError } {
     let registry = std.sys.Env.arg(0) ?? ""
     let name = std.sys.Env.arg(1) ?? ""
     let selector = std.sys.Env.arg(2) ?? ""
@@ -7,8 +7,8 @@ fn main() -> u8 needs { thorn.Machine, thorn_cli.Console } fails { thorn.Problem
         return 2
     }
     if selector == "" {
-        let versions = thorn.versions(registry, name)?
-        show_versions(name, versions, true)
+        let versions = thorn.list_versions(registry, name)?
+        for line in versions.releases { std.sys.Stdio.write_out("$line\n")? }
     } else {
         if !thorn.valid_version(selector) {return 2}
         let release = thorn.select_version(registry, name, selector)?

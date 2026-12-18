@@ -150,8 +150,24 @@ fn scan(src: &str) -> R<P> {
                 .find("\"\"\"")
                 .ok_or_else(|| format!("unterminated multiline string at line {l}"))?;
             let body = &s[3..end];
-            t.push((serde_json::to_string(body).map_err(|e| e.to_string())?, l));
-            l += body.matches('\n').count();
+            // Triple quotes allow literal quotes and newlines, but still process escapes.
+            let lines = body.matches('\n').count();
+            let body = body
+                .strip_prefix("\r\n")
+                .or_else(|| body.strip_prefix('\n'))
+                .unwrap_or(body);
+            let mut quoted = String::from('"');
+            let mut escaped = false;
+            for c in body.chars() {
+                if c == '"' && !escaped {
+                    quoted.push('\\');
+                }
+                quoted.push(c);
+                escaped = c == '\\' && !escaped;
+            }
+            quoted.push('"');
+            t.push((quoted, l));
+            l += lines;
             s = &s[end + 3..];
             continue;
         }
@@ -550,6 +566,8 @@ impl P {
             let v = if s.starts_with('$') {
                 s = &s[1..];
                 self.lit("$")
+            } else if s.starts_with(|c: char| c.is_ascii_digit()) {
+                self.lit("$")
             } else if s.starts_with('{') {
                 let j = end_brace(s)?;
                 let old = std::mem::replace(&mut self.t, scan(&s[1..j])?.t);
@@ -664,8 +682,14 @@ impl P {
                 continue;
             }
             self.frame.block_value = self.fact(start, &v);
-            let aliases = self.sources(&v);
-            if !aliases.is_empty() {
+            let mut aliases = self.sources(&v);
+            if self.t[start].0 == "move" {
+                // A branch transfers the value. Only nested loans survive the move.
+                if let Some(place) = self.place(&v) {
+                    aliases.retain(|a| a.loan || a.source != place);
+                }
+                self.frame.temporary.insert(v.clone(), aliases);
+            } else if !aliases.is_empty() {
                 self.frame.temporary.insert(v.clone(), aliases);
             }
             self.need("}")?;
@@ -1157,9 +1181,7 @@ impl P {
                 let a = self.rt("list", &[]);
                 let mut position = 0;
                 while !self.eat("]") {
-                    let comp = (0..)
-                        .take_while(|n| !matches!(self.at(*n), "" | "]" | "," | ";"))
-                        .find(|n| self.at(*n) == "for");
+                    let comp = comprehension(self.t[self.i..].iter().map(|t| t.0.as_str()));
                     if let Some(offset) = comp {
                         let start = self.i;
                         self.i += offset + 1;
@@ -1169,10 +1191,16 @@ impl P {
                         self.need("]")?;
                         let end = self.i;
                         self.i = start;
-                        self.iter(&k, &it);
-                        let v = self.expr(0)?;
-                        self.rt("push", &[&a, &v]);
-                        self.end_iter()?;
+                        self.scoped(|p| {
+                            p.bind_local(&k);
+                            p.iter(&k, &it);
+                            let v = p.expr(0)?;
+                            p.expect_type(start, &v, element.as_ref())?;
+                            p.need("for")?;
+                            p.rt("push", &[&a, &v]);
+                            p.end_iter()?;
+                            Ok(())
+                        })?;
                         self.i = end;
                         break;
                     }
@@ -1342,8 +1370,9 @@ impl P {
             }
             _ if matches!(
                 z.as_str(),
-                "std" | "Vec" | "Map" | "Set" | "tar" | "tls" | "http"
-            ) && !self.vars.contains(&z)
+                "std" | "Vec" | "Map" | "Set" | "tar" | "tls" | "http" | "xml" | "cli" | "zip"
+            ) && (z != "cli" || (self.at(0) == "." && self.at(1) == "parse_as"))
+                && !self.vars.contains(&z)
                 && self.at(0) != "{" =>
             {
                 let mut k = z;
@@ -1436,7 +1465,10 @@ impl P {
                 let mut schema = None;
                 if matches!(
                     k.as_str(),
-                    "std.json.decode" | "std.json.encode" | "std.json.decode_bytes"
+                    "std.json.decode"
+                        | "std.json.encode"
+                        | "std.json.decode_bytes"
+                        | "cli.parse_as"
                 ) && self.at(0) == "<"
                 {
                     let start = self.i + 1;
@@ -1445,7 +1477,10 @@ impl P {
                         .iter()
                         .map(|x| x.0.as_str())
                         .collect::<String>();
-                    if ty == "std.json.Value" && k == "std.json.decode" {
+                    if k == "cli.parse_as" {
+                        let data = self.cli_schema(&ty)?.to_string();
+                        schema = Some(self.lit(&data));
+                    } else if ty == "std.json.Value" && k == "std.json.decode" {
                         k = "parse_json".into()
                     } else if k == "std.json.decode_bytes" {
                         if ty != "std.json.Value" {
@@ -1465,7 +1500,11 @@ impl P {
                 }
                 if matches!(
                     k.as_str(),
-                    "std.text.Pair"
+                    "zip.Entry"
+                        | "zip.Options"
+                        | "std.text.Pair"
+                        | "std.sys.Command"
+                        | "xml.Options"
                         | "std.os.Timespec"
                         | "std.sync.ChannelClosed"
                         | "std.sys.Stream.File"
@@ -1551,6 +1590,12 @@ impl P {
                     i64::MAX.to_string()
                 } else if k.starts_with("std.compress.gzip.GzipError.") {
                     self.lit(k.rsplit('.').next().unwrap())
+                } else if k == "tar.BLOCK_SIZE" {
+                    "512".into()
+                } else if k == "std.enc.HEX_VALUES" {
+                    self.rt("std.enc.HEX_VALUES", &[])
+                } else if k == "zip.Error.CrcMismatch" {
+                    self.lit("zip.Error.CrcMismatch")
                 } else if k == "std.sys.COPY_CHUNK" {
                     "65536".into()
                 } else if k == "std.os.ENOSYS.to_u32" {
@@ -1572,6 +1617,7 @@ impl P {
                         | "std.os.EINVAL"
                         | "std.os.EAGAIN"
                         | "std.os.EIO"
+                        | "std.os.ECHILD"
                         | "std.os.EINTR"
                         | "std.os.O_RDONLY"
                         | "std.os.O_CLOEXEC"
@@ -1580,7 +1626,16 @@ impl P {
                         | "std.sys.WRITABLE"
                 ) {
                     self.rt(&k, &[])
-                } else if k == "std.json.Value.Str" && self.eat("{") {
+                } else if k == "std.json.Number" && self.eat("{") {
+                    self.need("text")?;
+                    self.need(":")?;
+                    let v = self.expr(0)?;
+                    self.eat(",");
+                    self.need("}")?;
+                    self.rt("parse_json", &[&v])
+                } else if matches!(k.as_str(), "std.json.Value.Str" | "std.json.Value.Number")
+                    && self.eat("{")
+                {
                     self.need("value")?;
                     self.need(":")?;
                     let v = self.expr(0)?;
@@ -1666,6 +1721,7 @@ impl P {
                         self.label(&end);
                         self.load(&end)
                     } else if k.starts_with("tls.")
+                        || k == "tar.write_header_into"
                         || k == "http.format_request_head"
                         || k == "std.sys.Poll.register"
                         || k.starts_with("std.sys.ProcSys.")
@@ -1685,15 +1741,6 @@ impl P {
                     } else {
                         if let Some(s) = schema {
                             a.push(s)
-                        }
-                        if k == "std.json.skip_value" && a.len() == 2 {
-                            let end = self.rt(&k, &[&a[0], &a[1]]);
-                            let (_, key, _) = self.store.get(&a[1]).ok_or("JSON offset")?.clone();
-                            self.save(&key, &end);
-                            if self.eat("?") {
-                                self.check();
-                            }
-                            return Ok(end);
                         }
                         if k == "std.json.put_f64" && a.len() == 3 {
                             let n = self.rt("format_float", &[&a[0], &a[2]]);
@@ -1753,12 +1800,30 @@ impl P {
                         if a.len() > 3 || !known(&k) {
                             return Err(format!("unsupported primitive {k}/{}", a.len()));
                         }
-                        let result = if k == "std.sys.Env.var" && !self.direct_env && a.len() == 1 {
+                        let result = if k == "std.json.skip_value" && a.len() == 2 {
+                            let end = self.rt(&k, &[&a[0], &a[1]]);
+                            let (_, key, _) = self.store.get(&a[1]).ok_or("JSON offset")?.clone();
+                            self.save(&key, &end);
+                            end
+                        } else if k == "std.json.get_str" && a.len() == 2 {
+                            let (_, key, _) = self.store.get(&a[1]).ok_or("JSON offset")?.clone();
+                            let pair = self.rt(&k, &[&a[0], &a[1]]);
+                            let end = self.field(&pair, "end");
+                            let result = self.field(&pair, "value");
+                            self.save(&key, &end);
+                            result
+                        } else if k == "std.sys.Env.var" && !self.direct_env && a.len() == 1 {
                             let id = self.rt("env_id", &[]);
                             self.val(&format!("call i64 @bc_lookup(i64 {id},i64 {})", a[0]))
                         } else {
                             self.rt(&k, &a.iter().map(String::as_str).collect::<Vec<_>>())
                         };
+                        if k.starts_with("zip.Archive.") {
+                            self.types.insert(result.clone(), "zip.Archive".into());
+                        }
+                        if k == "xml.Scanner.with_options" {
+                            self.types.insert(result.clone(), "xml.Scanner".into());
+                        }
                         if k == "tar.Reader.with_options" {
                             self.types.insert(result.clone(), "tar.Reader".into());
                         }
@@ -1889,6 +1954,12 @@ impl P {
                         continue;
                     }
                     if let Some(ty) = self.types.get(&x) {
+                        if ty == "zip.Archive" {
+                            m = format!("zip.{m}");
+                        }
+                        if ty == "xml.Scanner" {
+                            m = format!("xml.{m}");
+                        }
                         if ty == "tar.Reader" {
                             m = format!("tar_{m}");
                         }
@@ -1960,7 +2031,16 @@ impl P {
                         "get" | "lookup_str" => m = "lookup".into(),
                         "push_f64_shortest" => m = "std.text.push_f64_shortest".into(),
                         "values_view" | "values" if self.at(0) == ")" => m = "object_values".into(),
-                        "keys" | "keys_view" if self.at(0) == ")" => m = "object_keys".into(),
+                        "keys" | "keys_view" if self.at(0) == ")" => {
+                            m = if self.types.get(&x).is_some_and(|ty| {
+                                ty.starts_with("Map<u32,") || ty.starts_with("Map<u64,")
+                            }) {
+                                "integer_keys"
+                            } else {
+                                "object_keys"
+                            }
+                            .into()
+                        }
                         "view_range" => m = "slice".into(),
                         _ => {}
                     }
@@ -1975,6 +2055,9 @@ impl P {
                     } else {
                         self.args()?
                     };
+                    if m == "lookup" && self.at(0) == "?" {
+                        m = "lookup_required".into();
+                    }
                     a.insert(0, x.clone());
                     if matches!(
                         m.as_str(),
@@ -2057,7 +2140,17 @@ impl P {
                 continue;
             }
             if matches!(self.at(0), ">" | "<") && self.at(1) == self.at(0) && min <= 6 {
-                let op = if self.at(0) == ">" { "lshr" } else { "shl" };
+                let op = if self.at(0) == "<" {
+                    "shl"
+                } else if self
+                    .types
+                    .get(&x)
+                    .is_some_and(|ty| matches!(ty.as_str(), "i64" | "i32" | "i16" | "i8"))
+                {
+                    "ashr"
+                } else {
+                    "lshr"
+                };
                 self.i += 2;
                 let y = self.expr(7)?;
                 if self.types.get(&x).is_some_and(|ty| ty == "simd") {
@@ -2065,9 +2158,10 @@ impl P {
                     continue;
                 }
                 let raw = self.rt("raw", &[&x]);
+                let y = self.rt("raw", &[&y]);
                 let shift = self.val(&format!("and i64 {y}, 63"));
                 let result = self.val(&format!("{op} i64 {raw}, {shift}"));
-                x = self.rt("uint", &[&result]);
+                x = self.rt(if op == "ashr" { "signed" } else { "uint" }, &[&result]);
                 continue;
             }
             // A leading minus on the next line can begin the tail expression.
@@ -2126,19 +2220,26 @@ impl P {
             }
             if op == "is" {
                 if let Some((tag, off)) = self.enum_prefix() {
-                    if self.at(off + 2) == "{"
-                        && self
-                            .payloads
-                            .contains(&format!("{tag}.{}", self.at(off + 1)))
+                    if self
+                        .payloads
+                        .contains(&format!("{tag}.{}", self.at(off + 1)))
                     {
-                        x = self.arm(&x)?;
+                        if self.at(off + 2) == "{" {
+                            x = self.arm(&x)?;
+                        } else {
+                            let variant = self.at(off + 1).to_owned();
+                            self.i += off + 2;
+                            let actual = self.rt("variant", &[&x]);
+                            let expected = self.lit(&format!("{tag}.{variant}"));
+                            x = self.rt("eq", &[&actual, &expected]);
+                        }
                         continue;
                     }
                 }
             }
             if op == "is"
                 && self.at(0) == "."
-                && matches!(self.at(1), "List" | "Object" | "Bool")
+                && matches!(self.at(1), "List" | "Object" | "Bool" | "Number")
                 && self.at(2) == "{"
             {
                 x = self.json_pattern(&x)?;
@@ -2198,6 +2299,14 @@ impl P {
                 }
                 self.i += 2;
                 self.need("(")?;
+                if self.at(0) == "." {
+                    let present = self.cmp("ne", &x, "-1");
+                    let inner = self.rt("option_inner", &[&x]);
+                    let nested = self.single_arm(&inner)?;
+                    self.need(")")?;
+                    x = self.val(&format!("and i64 {present}, {nested}"));
+                    continue;
+                }
                 if self.at(1) == "." {
                     let val = self.expr(0)?;
                     self.need(")")?;
@@ -2465,7 +2574,16 @@ impl P {
         if self.at(0) == "." && self.at(1) == "Some" && self.at(2) == "{" {
             self.i += 3;
             let name = self.take()?;
-            let key = if self.eat(":") { self.take()? } else { name };
+            let explicit = self.eat(":");
+            if explicit && self.at(0) == "." {
+                let inner = self.rt("option_inner", &[v]);
+                let test = self.single_arm(&inner)?;
+                self.eat(",");
+                self.need("}")?;
+                let present = self.cmp("ne", v, "-1");
+                return Ok(self.val(&format!("and i64 {present}, {test}")));
+            }
+            let key = if explicit { self.take()? } else { name };
             self.eat(",");
             self.need("}")?;
             if key != ".." {
@@ -2506,6 +2624,11 @@ impl P {
                 self.lit(&format!("{tag}.{id}"))
             };
             let mut valid = self.rt("eq", &[&actual, &expected]);
+            if !matches!(tag.as_str(), "std.sys.Exit" | "std.Result") {
+                let short = self.lit(&id);
+                let shorthand = self.rt("eq", &[&actual, &short]);
+                valid = self.val(&format!("or i64 {valid}, {shorthand}"));
+            }
             if self.eat("(") {
                 let mut i = 0;
                 while !self.eat(")") {
@@ -2521,7 +2644,14 @@ impl P {
                     let k = self.take()?;
                     if k != ".." {
                         let x = self.field(v, &k);
-                        let name = if self.eat(":") { self.take()? } else { k };
+                        let explicit = self.eat(":");
+                        if explicit && (self.enum_prefix().is_some() || self.at(0) == ".") {
+                            let nested = self.single_arm(&x)?;
+                            valid = self.val(&format!("and i64 {valid}, {nested}"));
+                            self.eat(",");
+                            continue;
+                        }
+                        let name = if explicit { self.take()? } else { k };
                         if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
                             return Err("invalid pattern binding".into());
                         }
@@ -2783,7 +2913,11 @@ impl P {
     }
     fn stmt(&mut self, tail: bool) -> R<()> {
         if self.at(0) == "{" {
-            return self.block(false);
+            let start = self.i;
+            self.skip("{", "}")?;
+            let returns = tail && self.at(0) == "}";
+            self.i = start;
+            return self.block(returns);
         }
         if self.eat("assert") {
             let l = self.t[self.i - 1].1;
@@ -2880,6 +3014,33 @@ impl P {
                 probe += 1;
             }
             let yields = tail && has_else && self.t.get(probe + 1).is_some_and(|t| t.0 == "}");
+            // Foreign services in a branch for a different OS need not exist
+            // on this host. Only fold complete, literal target comparisons.
+            let host_os = if cfg!(target_os = "macos") {
+                "1u8"
+            } else {
+                "0u8"
+            };
+            if ["std", ".", "os", ".", "target_os", "(", ")"]
+                .iter()
+                .enumerate()
+                .all(|(i, s)| self.at(i) == *s)
+                && self.at(9) == "{"
+                && matches!(self.at(7), "==" | "!=")
+                && matches!(self.at(8), "0u8" | "1u8" | "2u8")
+                && (self.at(8) == host_os) != (self.at(7) == "==")
+            {
+                self.i += 9;
+                self.skip("{", "}")?;
+                if self.eat("else") {
+                    return if self.at(0) == "if" {
+                        self.stmt(yields)
+                    } else {
+                        self.block(yields)
+                    };
+                }
+                return Ok(());
+            }
             let mark = self.mark();
             let c = self.condition()?;
             let before = self.frame.moved.clone();
@@ -2972,9 +3133,13 @@ impl P {
             let end = self.id();
             self.jump(&top);
             self.label(&top);
+            let start = self.i;
             let c = if cond { self.condition()? } else { "1".into() };
             self.branch(&c, &body, &end);
             self.label(&body);
+            if cond {
+                self.skip_absent(start, &end);
+            }
             self.begin_iter(top, end.clone(), None, cond);
             self.loop_body()?;
             let result = self.end_iter()?;
@@ -3161,6 +3326,26 @@ impl P {
                 self.label(&yes);
                 let inner = self.rt("option_inner", &[&value]);
                 self.save(&name, &inner);
+                return Ok(());
+            }
+            if self.at(0) == "." && self.at(2) == "(" {
+                let pattern = self.i;
+                self.i += 2;
+                self.skip("(", ")")?;
+                self.need("=")?;
+                let value = self.expr(0)?;
+                self.need("else")?;
+                let resume = self.i;
+                self.i = pattern;
+                let valid = self.single_arm(&value)?;
+                self.i = resume;
+                let ok = self.id();
+                let fail = self.id();
+                self.branch(&valid, &ok, &fail);
+                self.label(&fail);
+                self.block(false)?;
+                self.jump(&ok);
+                self.label(&ok);
                 return Ok(());
             }
             if self.eat(".") {
@@ -3569,6 +3754,9 @@ impl P {
                 let ty = self.parsed_type()?;
                 self.frame.params.push(self.known_type(&ty));
                 if ty == "u32" {
+                    let raw = self.load(&k);
+                    let narrowed = self.rt("to_u32", &[&raw]);
+                    self.save(&k, &narrowed);
                     self.u32s.insert(k.clone());
                 }
                 self.types.insert(k.clone(), ty);
@@ -3861,6 +4049,39 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1)
     }
+}
+
+// Only a top-level "for" belongs to this vector, not one inside an element.
+fn comprehension<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let mut depth = 0;
+    for (i, t) in tokens.enumerate() {
+        match t {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" if depth == 0 => break,
+            ")" | "]" | "}" => depth -= 1,
+            "," | ";" if depth == 0 => break,
+            "for" if depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(7)]
+fn comprehension_scope() {
+    let a: bool = kani::any();
+    let b: bool = kani::any();
+    let stop: bool = kani::any();
+    let inner = if a { "for" } else { "," };
+    let close = if b { "]" } else { "x" };
+    let separator = if stop { "," } else { "x" };
+    let result = comprehension(["[", inner, close, separator, "for"].into_iter());
+    assert_eq!(result, if b && !stop { Some(4) } else { None });
+    kani::cover!(a && result.is_some());
+    kani::cover!(!b && result.is_none());
+    kani::cover!(b && stop);
 }
 
 fn known(op: &str) -> bool {

@@ -4,6 +4,7 @@ fn main() -> u8 fails { thorn.Problem } {
  if !relative("bin/thorn") || relative("../bad") {return 3}
  if !valid_hash("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") || valid_hash("00"){return 4}
  let a = Action { name: "demo", platform: "linux", runsOn: "linux", outputs: ["out"], source: Source {}, vendor: "", script: "echo ok", argv: [], tools: [], env: [], files: [] }
- check(a)?
+ check(false, a)?
+ check(true, a)?
  0u8
 }

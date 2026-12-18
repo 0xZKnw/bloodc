@@ -4,6 +4,7 @@ ps_c_invoke_label_decide i64 u64 u64 in out
 ps_c_invoke_label_derive i64 u64 u64 in out
 ps_c_invoke_fetch i64 u64 u64 in out
 ps_c_invoke_module i64 u64 u64 in out
+ps_c_write_reply i64 in
 ps_c_reply_len i64
 ps_c_take_reply i64 out
 ps_sys_random i64 out
@@ -32,30 +33,34 @@ thorn_cache_get i32 cstr cstr cstr u64
 thorn_capture i32 cstr
 thorn_log_tail ptr cstr
 thorn_self ptr
-thorn_worker i32 u64
+thorn_worker i32 u64 cstr
+thorn_spool ptr
 thorn_finished i64
 thorn_drain void
 thorn_step_lock i32 cstr
 thorn_head ptr cstr
+thorn_commit_time ptr cstr cstr
 thorn_git ptr cstr cstr cstr cstr cstr cstr i32
 thorn_version ptr
 thorn_assets ptr
 thorn_error ptr
-thorn_lock i32 cstr
+thorn_lock i32 cstr i32
+thorn_sync i32 cstr
 thorn_link i32 cstr cstr
 thorn_exchange i32 cstr cstr
 thorn_resolve ptr cstr
 thorn_executable i32 cstr
 thorn_sha ptr cstr
-thorn_download i32 cstr cstr cstr
-thorn_unpack i32 cstr cstr cstr
+thorn_download i32 cstr cstr cstr u64 u64 i32 i32
+thorn_unpack i32 cstr cstr i32 cstr
+thorn_unpack_runtime i32 cstr
 thorn_copy i32 cstr cstr
 thorn_merge i32 cstr cstr
 thorn_seal i32 cstr
 thorn_remove i32 cstr
 thorn_pack ptr cstr cstr
 thorn_upgrade_lock i32 cstr
-thorn_release_get i32 cstr cstr cstr u64
+thorn_release_get i32 cstr cstr u64 u64
 thorn_cli_init void
 thorn_status void in
 thorn_pulse void i32

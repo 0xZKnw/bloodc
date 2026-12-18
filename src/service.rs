@@ -104,6 +104,7 @@ impl P {
         self.need("{")?;
         let mut ok = self.rt(
             match kind.as_str() {
+                "Number" => "is_number",
                 "Object" => "is_object",
                 "List" => "is_list",
                 "Bool" => "is_bool",
@@ -124,6 +125,11 @@ impl P {
                     };
                     let eq = self.cmp("eq", value, expected);
                     ok = self.val(&format!("and i64 {eq}, {ok}"));
+                }
+                ("Number", "value") => {
+                    let name = if self.eat(":") { self.take()? } else { field };
+                    let number = self.rt("json_number", &[value]);
+                    self.save(&name, &number)
                 }
                 ("List", "items") | ("Bool", "value") => {
                     let name = if self.eat(":") { self.take()? } else { field };

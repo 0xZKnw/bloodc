@@ -40,3 +40,24 @@ Chaque ligne rapporte quatre lancements de `thermite lock` dans l’ordre A, B, 
 Le dernier essai est parti d’un second profil de CloudWatch. Sur 2 026 échantillons, 212 concernaient la validation UTF-8 et 163 l’enregistrement des racines du ramasse-miettes. Le compilateur produit lui-même les codes d’opération à partir de chaînes Rust et les encode octet par octet comme constantes LLVM. Le runtime vérifie cet invariant en mode debug. Le compilateur omet les racines des résultats garantis scalaires. La lecture des données et des clés dynamiques reste distincte. Un test Rust compare les accès statiques et dynamiques et contrôle que la taille occupée dans l’arène reste inchangée. Les tests Blood vérifient également la mutation d’un champ dans une collection.
 
 Les sorties comparées sont égales après normalisation dans les quatre essais. Les deux variantes intermédiaires ne suffisent pas à établir le respect du délai AWS. Les variations de charge pendant les tests de fond rendent les chiffres de lignes différentes peu comparables. Les deux modifications du dernier essai ont été évaluées ensemble.
+
+## 17 décembre 2026, recherche de variables dans PsychoScript
+
+Base `e6ae4c0` avec les changements locaux de compatibilité, PsychoScript `89242281e2f44a5433cd0e3a83c8bb760ddfa105` et regex de Thermite `ebdfb7b`. Apple M5, macOS 27.2 arm64, Rust 1.98.1 en mode release et Apple Clang 21. Les durées concernent l’exécution des programmes déjà compilés.
+
+- Le test amont 406 a dépassé le délai exploratoire de 100 s. Dans le profil du processus, 98 échantillons sur 167 se trouvent dans `comp_declare_pat`. À chaque déclaration, une boucle cherche un doublon en relisant les noms précédents. Pour 65 535 noms distincts, le coût de cette recherche croît comme le carré du nombre de noms.
+- Hypothèse testée et retenue. Un index des valeurs scalaires du champ permet de sauter la boucle quand la clé manque. Le compilateur exige un compteur local `u32`, une seule condition d’égalité sur un champ, des accès indépendants du compteur en dehors de la ligne examinée et un incrément unitaire. Le runtime conserve le préfixe lors d’un ajout et l’abandonne en cas de mutation des lignes, de remplacement ou de collecte. En cas de correspondance possible ou de représentation non prise en charge, le programme exécute la boucle. Les tests Blood et Rust contrôlent les bornes, les alias, les remplacements et les ajouts. Kani vérifie la détection des écritures sur une liste et une ligne, avec deux indices inférieurs à quatre, une écriture arbitraire et un déroulage de neuf.
+- Le premier essai du test 406 passe en 11,76 s (953 270 272 octets de mémoire résidente au pic). La référence est censurée à 100 s et les autres tests ont pu modifier la charge. On ne peut pas en déduire un facteur d’accélération précis. Les assertions d’origine acceptent 65 535 variables locales et refusent la suivante. Les paramètres et la taille maximale des objets sont aussi vérifiés.
+- Le test 404 a également dépassé 100 s. Le profil montre notamment 207 échantillons sur 802 à une adresse de `bi_web_utf8_width`. L’exécutable initial passe en 232,11 s. Aucun changement de conversion de texte n’a été évalué. Le délai de ce seul test passe de 180 à 900 s pour conserver les 20 000 itérations et les limites mémoire du test amont. Cette modification ne mesure aucun gain de vitesse.
+
+Après les autres compilations, le test 406 recompilé avec la garde finale sur le compteur local passe en **8,79 s** (952 975 360 octets au pic). La commande de compilation utilise `--test 'sync_dev #406' --native` avec le pont C autonome du corpus. La suite de 214 tests inclut aussi le test 404 avec son entrée complète.
+
+Pour isoler la boucle, un programme réduit appelle une fonction qui cherche `s.frames[f].rows[i].name == value` avec `f = 0`, un compteur et des noms `u32`. Elle renvoie vrai si la clé est présente avec `kind == 1`, sinon elle ajoute la ligne avec ce genre et renvoie faux. Le programme vérifie 8 192 absences successives pour les noms de 0 à 8 191, puis la présence de 8 191 et une taille finale de 8 192. A désigne le binaire avant indexation et B le binaire indexé.
+
+| Mesure en secondes, lancement inclus | A | B | B | A |
+|---|---:|---:|---:|---:|
+| Premier essai exploratoire sous charge | 7,88 | 0,21 | | |
+| Binaire final, temps mural avec `time -p` | 2,08 | 0,21 | < 0,01 | 2,10 |
+| Binaires déjà lancés, `perf_counter_ns` | 1,9641 | 0,0078 | 0,0076 | 1,9609 |
+
+La résolution de `time -p` et le premier démarrage de B motivent la dernière série. Les temps de cet exemple réduit ne prédisent pas le gain global de PsychoScript.

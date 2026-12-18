@@ -69,11 +69,17 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
                 .is_some_and(|filter| tokens[i + 1].0.contains(filter))
         {
             let name = &tokens[i + 1].0;
-            if tokens.get(i + 2).is_none_or(|t| t.0 != "{") {
+            let seeded = tokens.get(i + 2..i + 7).is_some_and(|ts| {
+                ts.iter()
+                    .map(|t| t.0.as_str())
+                    .eq(["(", "seed", ":", "u64", ")"])
+            });
+            let body = i + if seeded { 7 } else { 2 };
+            if tokens.get(body).is_none_or(|t| t.0 != "{") {
                 return Err("unsupported test signature".into());
             }
             let l = tokens[i].1;
-            let mut j = i + 3;
+            let mut j = body + 1;
             let mut braces = 1;
             while j < tokens.len() && braces != 0 {
                 match tokens[j].0.as_str() {
@@ -88,9 +94,15 @@ fn index(path: &Path, defs: &mut HashMap<String, Vec<Unit>>, p: &mut P) -> R<()>
             }
             // A test is a fallible unit block. A bare return succeeds, and
             // blood_exit converts a propagated error into a failing status.
-            let mut part = scan("fn main() fails { TestFailure } {")?.t;
+            let mut part = scan(if seeded {
+                r#"fn main() needs { std.test.Asserts, std.sys.Env } fails { TestFailure } {
+                  let seed: u64 = std.text.parse_u64(std.sys.Env.arg(0) ?? "0") ?? { return 2u8 };"#
+            } else {
+                "fn main() needs { std.test.Asserts } fails { TestFailure } {"
+            })?
+            .t;
             part.pop();
-            part.extend_from_slice(&tokens[i + 3..j - 1]);
+            part.extend_from_slice(&tokens[body + 1..j - 1]);
             part.extend([("0u8".into(), l), ("}".into(), l), ("".into(), l)]);
             p.matches.push(format!("{}:{l} {name}", path.display()));
             defs.entry("__selected_test".into())
@@ -339,6 +351,17 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
                     == 1
             {
                 units.retain(|u| u.path.parent() == Some(&dir));
+            } else if units.len() > 1 && symbol.contains('.') {
+                // A standalone example may shadow a workspace definition.
+                // Outside the example, prefer a unique package declaration.
+                let packaged = |u: &Unit| {
+                    u.path
+                        .parent()
+                        .is_some_and(|p| p.join("package.blood").is_file())
+                };
+                if units.iter().filter(|u| packaged(u)).count() == 1 {
+                    units.retain(packaged);
+                }
             }
         }
     }
@@ -573,6 +596,17 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
             pending.push(key.clone());
         }
     }
+    // A public type with private fields can only be constructed in its defining namespace.
+    let sealed: HashMap<_, _> = defs
+        .iter()
+        .filter(|(key, us)| {
+            us.len() == 1
+                && p.records
+                    .get(*key)
+                    .is_some_and(|ts| ts.iter().any(|t| t.0 == "priv"))
+        })
+        .map(|(key, us)| (key.clone(), us[0].scope.clone()))
+        .collect();
     let owners: HashMap<_, _> = defs
         .iter()
         .filter(|(_, us)| graph.is_some() && us.len() == 1)
@@ -615,6 +649,9 @@ pub fn compile(p: &mut P, root: &Path, extra: Option<&String>) -> R<()> {
             )
         })?;
         for (idx, (callee, _)) in p.calls.iter().enumerate().skip(old) {
+            if sealed.get(callee).is_some_and(|scope| *scope != p.scope) {
+                return Err(format!("{k}: priv struct literal {callee}"));
+            }
             let source = p.call_sources.get(&idx).unwrap_or(&u.path);
             if let (Some(graph), Some((path, private))) = (
                 &graph,

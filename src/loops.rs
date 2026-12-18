@@ -166,4 +166,102 @@ impl P {
         borrow::merge(&mut self.frame.origins, state.aliases);
         Ok(state.result)
     }
+
+    // while i < end { if path[i].field == key { ... } i = i + 1u32 }
+    // When key is absent the sole effect is advancing i to end. Only
+    // consider pure, invariant paths and local unsigned loop counters.
+    pub fn skip_absent(&mut self, start: usize, exit: &str) {
+        if self.i != start + 3
+            || self.t[start + 1].0 != "<"
+            || self.at(0) != "{"
+            || self.at(1) != "if"
+        {
+            return;
+        }
+        let index = self.t[start].0.clone();
+        let limit = self.t[start + 2].0.clone();
+        let unsigned = |name: &str| {
+            self.types.get(name).is_some_and(|t| t == "u32") && self.vars.contains(name)
+        };
+        if !unsigned(&index) || !unsigned(&limit) || index == limit {
+            return;
+        }
+        // The counter must be a local value, never a reference that could
+        // also be read through the search key or a path component.
+        if !self
+            .frame
+            .names
+            .get(&index)
+            .is_some_and(|slot| !self.frame.cells.contains(slot))
+        {
+            return;
+        }
+        let base = self.at(2).to_owned();
+        if base == index || !self.vars.contains(&base) {
+            return;
+        }
+        let mut j = 3;
+        let mut path = vec![];
+        loop {
+            let name = self.at(j + 1);
+            match self.at(j) {
+                "." if name != "len" && name.starts_with(|c: char| c.is_ascii_lowercase()) => {
+                    path.push((false, name.to_owned()));
+                    j += 2;
+                }
+                "[" if self.at(j + 2) == "]" && name == index => break,
+                "[" if self.at(j + 2) == "]" && self.vars.contains(name) => {
+                    path.push((true, name.to_owned()));
+                    j += 3;
+                }
+                _ => return,
+            }
+        }
+        let field = self.at(j + 4).to_owned();
+        let key = self.at(j + 6).to_owned();
+        if self.at(j + 3) != "."
+            || field == "len"
+            || !field.starts_with(|c: char| c.is_ascii_lowercase())
+            || self.at(j + 5) != "=="
+            || key == index
+            || !self.vars.contains(&key)
+            || self.at(j + 7) != "{"
+        {
+            return;
+        }
+        j += 8;
+        let mut depth = 1;
+        while depth > 0 {
+            match self.at(j) {
+                "" => return,
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        let tail = [index.as_str(), "=", &index, "+", "1u32", "}"];
+        if !tail.iter().enumerate().all(|(k, &t)| self.at(j + k) == t) {
+            return;
+        }
+        let mut list = self.load(&base);
+        for (subscript, name) in path {
+            list = if subscript {
+                let sub = self.load(&name);
+                self.rt("index", &[&list, &sub])
+            } else {
+                self.field(&list, &name)
+            };
+        }
+        let needle = self.load(&key);
+        let bound = self.load(&limit);
+        let absent = self.rt(&format!("absent.{field}"), &[&list, &needle, &bound]);
+        let skip = self.id();
+        let normal = self.id();
+        self.branch(&absent, &skip, &normal);
+        self.label(&skip);
+        self.save(&index, &bound);
+        self.jump(exit);
+        self.label(&normal);
+    }
 }

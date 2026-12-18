@@ -257,7 +257,7 @@ impl Graph {
                 pkg.dir.join(path)
             } else if let Some(dir) = members.get(&dep) {
                 dir.clone()
-            } else if matches!(dep.as_str(), "http" | "tls" | "tar") {
+            } else if matches!(dep.as_str(), "http" | "tls" | "tar" | "xml" | "zip") {
                 continue;
             } else {
                 return Err(format!("missing dependency {dep} of {name}"));

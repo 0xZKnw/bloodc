@@ -70,6 +70,7 @@ THERMITE_DIR ?= target/upstream-thermite
 .PHONY: thermite-test upstream-test thorn-test
 thermite-test: compiler
 	python3 tests/thermite.py "$(CORPUS_DIR)/thermite" "$(THERMITE_DIR)"
+	THERMITE_SCRATCH="$(CURDIR)/target/semantics" bun "$(THERMITE_DIR)/blood/semantics/run.mjs" --blood "$(CURDIR)/target/thermite"
 
 upstream-test: compiler
 	python3 tests/upstream.py --corpus "$(CORPUS_DIR)" --fixtures "$(THERMITE_DIR)" $(UPSTREAM_FLAGS)

@@ -124,15 +124,22 @@ pub fn convert(op: &str, a: V, b: V, c: V) -> io::Result<V> {
             let mut iter = data.iter().copied();
             while let Some(byte) = iter.next() {
                 if byte == b'%' {
-                    let mut hex = || {
-                        iter.next()
-                            .and_then(|b| (b as char).to_digit(16))
-                            .ok_or_else(invalid)
+                    let at = data.len() - iter.len() - 1;
+                    let mut hex = || iter.next().and_then(|b| (b as char).to_digit(16));
+                    let Some((hi, lo)) = hex().zip(hex()) else {
+                        return Ok(malformed_at(at));
                     };
-                    out.push((16 * hex()? + hex()?) as u8);
+                    out.push((16 * hi + lo) as u8);
                 } else {
                     out.push(byte);
                 }
+            }
+            if let Err(err) = std::str::from_utf8(&out) {
+                let mut raw = 0;
+                for _ in 0..err.valid_up_to() {
+                    raw += if data[raw] == b'%' { 3 } else { 1 };
+                }
+                return Ok(malformed_at(raw));
             }
             append(b, &out)?;
         }
@@ -147,7 +154,19 @@ fn strict_decoding_is_atomic() {
     convert("std.url.decode_segment", string("a+%2F%C3%A9"), out, 0).unwrap();
     assert_eq!(text(out), "a+/é");
     for bad in ["%", "%2", "%xy", "%FF"] {
-        assert!(convert("std.url.decode_segment", string(bad), out, 0).is_err());
+        assert_eq!(
+            convert(
+                "std.url.decode_segment",
+                string(format!("a%20{bad}")),
+                out,
+                0
+            )
+            .unwrap(),
+            NONE
+        );
+        let err = call("catch", 0, 0, 0).unwrap();
+        assert_eq!(get(err, "at"), 4);
+        assert_eq!(text(get(err, "@tag")), "std.Malformed");
         assert_eq!(text(out), "a+/é");
     }
 }

@@ -527,6 +527,7 @@ pub(super) fn run(cmd: V, check: bool) -> io::Result<V> {
     if let Some(sig) = integer(get(result, "number")) {
         set(result, "signal", sig as V);
     }
+    set(out, "timed_out", 0);
     set(out, "status", result);
     if check && !status.success() {
         return Ok(raise(out));
@@ -545,6 +546,7 @@ fn command_status_and_failures() {
     set(c, "env", list(vec![string("A=example")]));
     let r = run(c, false).unwrap();
     assert_eq!(text(get(r, "stdout")), "example");
+    assert_eq!(get(r, "timed_out"), 0);
     assert_eq!(get(get(r, "status"), "code"), 7);
     let absent = command(string("/missing/bloodc/test/program"));
     assert_eq!(
